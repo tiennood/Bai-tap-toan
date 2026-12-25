@@ -27,10 +27,12 @@ static std::vector<Op> gen_ops(uint64_t blk, int n, int plies, uint64_t seed) {
     return out;
 }
 
-int main() {
+int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    if (load_pattern_eval_file("models/eval_20xu_v4.bin") != 3) { printf("FAIL load v4\n"); return 1; }
+    const char* eval_path = (argc >= 2) ? argv[1] : "models/eval_20xu_v4_hybrid.bin";
+    if (load_pattern_eval_file(eval_path) != 3) { printf("FAIL load %s\n", eval_path); return 1; }
     OpeningBook cbk; cbk.load("models/cross.bin");
+    g_fast_exact_cap = 18;
 
     struct BSpec { const char* name; uint64_t blk; const OpeningBook* bk; };
     BSpec bs[3] = {

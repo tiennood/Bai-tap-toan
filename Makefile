@@ -2,7 +2,7 @@ CXX      ?= g++
 CXXFLAGS ?= -O3 -march=native -std=c++17 -pthread -Wall -Wno-unused-function -Wno-unused-variable
 BIN      := bin
 
-.PHONY: all cli verify bench test-simd dfpn train loss-killer calibrate ab-mpc ab-stab doe hunter proof ladder clean
+.PHONY: all cli verify bench bench-deep h2h-worker test-simd dfpn train loss-killer calibrate ab-mpc ab-stab doe hunter proof ladder clean
 
 all: cli verify test-simd
 
@@ -18,10 +18,16 @@ verify: $(BIN)
 
 test-simd: $(BIN)
 	$(CXX) $(CXXFLAGS) pipeline/01_test_simd_exact.cpp -o $(BIN)/01_test_simd_exact
-	./$(BIN)/01_test_simd_exact
+	./$(BIN)/01_test_simd_exact models/eval_20xu_v4_hybrid.bin
 
 bench: cli
 	./$(BIN)/othello_cli bench models/eval_20xu_v4_hybrid.bin
+
+bench-deep: cli
+	./$(BIN)/othello_cli bench-deep models/eval_20xu_v4_hybrid.bin
+
+h2h-worker: $(BIN)
+	$(CXX) $(CXXFLAGS) pipeline/07_h2h_worker.cpp -o $(BIN)/h2h_worker
 
 dfpn: $(BIN)
 	$(CXX) $(CXXFLAGS) pipeline/01_dfpn_solver.cpp -o $(BIN)/01_dfpn_solver

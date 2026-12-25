@@ -102,21 +102,33 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (cmd == "bench") {
+    if (cmd == "bench" || cmd == "bench-deep") {
         const char* eval_path = (argc >= 3) ? argv[2] : "models/eval_20xu_v4_hybrid.bin";
         int nb = load_pattern_eval_file(eval_path);
         std::printf("Loaded %s -> boards=%d | active_threads=%d | tt_buckets=%zu (%zu MB)\n",
                     eval_path, nb, cpu_topo().effective_search_threads(),
                     cpu_topo().shared_tt_buckets, (cpu_topo().shared_tt_buckets * sizeof(TTBucket)) >> 20);
         struct Case { const char* name; Board b; int budget; bool wdl; };
-        std::vector<Case> cases = {
-            {"4H_mid44",  gen_pos(MASK_4HOLE,   44, 101), 1200, false},
-            {"Oct_mid38", gen_pos(MASK_OCT12,   38, 202), 1200, false},
-            {"C16_mid34", gen_pos(MASK_CROSS16, 34, 303), 1200, false},
-            {"4H_ex20",   gen_pos(MASK_4HOLE,   20, 404), 3500, true},
-            {"Oct_ex20",  gen_pos(MASK_OCT12,   20, 505), 3500, true},
-            {"C16_ex20",  gen_pos(MASK_CROSS16, 20, 606), 3500, true},
-        };
+        std::vector<Case> cases;
+        if (cmd == "bench") {
+            cases = {
+                {"4H_mid44",  gen_pos(MASK_4HOLE,   44, 101), 1200, false},
+                {"Oct_mid38", gen_pos(MASK_OCT12,   38, 202), 1200, false},
+                {"C16_mid34", gen_pos(MASK_CROSS16, 34, 303), 1200, false},
+                {"4H_ex20",   gen_pos(MASK_4HOLE,   20, 404), 3500, true},
+                {"Oct_ex20",  gen_pos(MASK_OCT12,   20, 505), 3500, true},
+                {"C16_ex20",  gen_pos(MASK_CROSS16, 20, 606), 3500, true},
+            };
+        } else {
+            cases = {
+                {"4H_mid44",  gen_pos(MASK_4HOLE,   44, 101), 1000, false},
+                {"Oct_mid38", gen_pos(MASK_OCT12,   38, 202), 1000, false},
+                {"C16_mid34", gen_pos(MASK_CROSS16, 34, 303), 1000, false},
+                {"4H_ex22",   gen_pos(MASK_4HOLE,   22, 707), 7000, true},
+                {"Oct_ex22",  gen_pos(MASK_OCT12,   22, 808), 7000, true},
+                {"C16_ex24",  gen_pos(MASK_CROSS16, 24, 909), 7000, true},
+            };
+        }
         ParallelSolver solver;
         uint64_t tot_nodes = 0;
         long long tot_ms = 0;

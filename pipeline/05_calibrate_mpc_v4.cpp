@@ -37,16 +37,17 @@ struct RegStat {
     }
 };
 
-int main() {
+int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    const char* eval_path = (argc >= 2) ? argv[1] : "models/eval_20xu_v4_hybrid.bin";
     PatternEvalBank ev_v4;
-    if (ev_v4.load("models/eval_20xu_v4.bin") != 3) { printf("FAIL load v4\n"); return 1; }
+    if (ev_v4.load(eval_path) != 3) { printf("FAIL load %s\n", eval_path); return 1; }
 
     uint64_t blks[3] = {0x0042000000004200ULL, 0xC3810000000081C3ULL, 0xC3C300000000C3C3ULL};
     const char* names[3] = {"4-Hole", "Octagon-12", "Cross-16"};
     const int max_emp[3] = {56, 48, 44};
 
-    printf("=== CALIBRATING MPC (a, sigma in raw 1/14-disc units) ON eval_20xu_v4.bin ===\n");
+    printf("=== CALIBRATING MPC (a, sigma in raw 1/14-disc units) ON %s ===\n", eval_path);
     // Print C++ struct table format directly!
     double out_a[3][4][6]{};
     double out_s[3][4][6]{};
