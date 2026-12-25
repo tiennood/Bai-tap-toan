@@ -1,0 +1,12 @@
+bin/
+build/
+*.o
+*.obj
+*.exe
+*.out
+*.pdb
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
