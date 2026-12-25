@@ -15,6 +15,29 @@ Xét trò chơi tổng bằng không (Zero-Sum), hữu hạn, tất định trê
 | **Octagon-12** | `0xC3810000000081C3` | 48 | 8 | 8 góc ngoài + 4 ô hõm (notch) `b2, g2, b7, g7` |
 | **Cross-16** | `0xC3C300000000C3C3` | 44 | 8 | 4 cánh đối xứng độc lập, chẵn lẻ vùng (4-arm parity) quyết định tàn cuộc |
 
+### Luật chơi & Trạng thái khởi đầu
+
+- **Bố trí ban đầu (áp dụng đồng nhất cho cả 4 bàn):** 4 quân đặt chéo ở tâm bàn $8 \times 8$:
+  - **Đen (`X`):** `e4`, `d5` — **luôn đi trước**.
+  - **Trắng (`O`):** `d4`, `e5`.
+  - **Ô bị chặn (`#`):** cố định suốt ván, không được đặt quân vào và **ngắt đường kẹp** (không kẹp xuyên qua ô `#`).
+
+```text
+  a b c d e f g h
+1 . . . . . . . .
+2 . . . . . . . .
+3 . . . * . . . .   <- 4 nước đầu hợp lệ của Đen (X): d3, c4, f5, e6
+4 . . * O X . . .      (tương đương toán học nhau qua phép đối xứng D4)
+5 . . . X O * . .
+6 . . . . * . . .
+7 . . . . . . . .
+8 . . . . . . . .
+```
+
+- **Luật đặt & lật quân:** Chỉ được đặt vào ô trống kẹp được **ít nhất 1 quân đối thủ liên tiếp** giữa quân mới đặt và 1 quân mình theo ít nhất 1 trong **8 hướng** (ngang, dọc, 2 đường chéo). Toàn bộ quân địch bị kẹp trên mọi hướng hợp lệ lật sang màu mình cùng lúc; quân không di chuyển, không bị xóa.
+- **Bắt buộc đi & Mất lượt (Pass):** Còn nước hợp lệ thì bắt buộc phải đi. Không còn nước hợp lệ nào → mất lượt (`Pass`), đối thủ đi tiếp.
+- **Kết thúc & Tính điểm:** Ván kết thúc khi cả 2 bên đều không còn nước hợp lệ (kín bàn hoặc 1 bên còn `0` quân). Bên nhiều quân hơn thắng (`score = |X| - |O|`), bằng quân là hòa.
+
 ---
 
 ## 2. Sơ đồ Quy trình 7 Giai đoạn tạo ra thuật toán
