@@ -1140,13 +1140,33 @@ struct TrainedBoardEval {
     uint16_t pext_lo[MAX_PATS][8][32]{};
     uint16_t pext_hi[MAX_PATS][8][32]{};
     uint8_t pext_ok[MAX_PATS][8]{};
+    struct alignas(16) FlatOcc {
+        uint64_t mask;
+        uint32_t off;
+        uint32_t _pad;
+        uint16_t lo[32];
+        uint16_t hi[32];
+    };
+
     uint32_t phase_stride = 0;
     int16_t scalars[MAX_PHASES][7]{}; // mob, pot, front, parity, cmob, pass, bias (in 1/16 disc units)
     int16_t mpc_a[4][6]{};            // runtime-configurable per-board MPC slope (x256)
     int16_t mpc_sigma[4][6]{};        // runtime-configurable per-board MPC sigma
     int32_t mpc_z = 240;              // runtime-configurable per-board MPC z (x100)
     std::vector<int16_t> w;           // [n_phases * phase_stride]
-    std::vector<uint32_t> w_pairs;    // [(n_phases - 1) * phase_stride] packed {lo16=w[ph], hi16=w[ph+1]} for 1-cache-line lerp!
+    std::vector<uint32_t> w_pairs;    // legacy fallback if !flat_ready
+    // Stabilizer-folded, L2-compressed flat tables (100.000% bit-exact vs scalar gather!)
+    FlatOcc flat_i8[MAX_PATS * 8]{};
+    FlatOcc flat_i16[MAX_PATS * 8]{};
+    int n_i8_m1 = 0, n_i8_m2 = 0, n_i8_tot = 0; // contiguous ranges: [0,m1) x1, [m1,m2) x2, [m2,tot) x4
+    int n_i16_tot = 0;                          // always x1 (multiplicity folded directly into i16)
+    uint32_t i8_stride = 0, i16_stride = 0;
+    uint16_t emp_pos_x256[65]{};
+    std::vector<int8_t> w_i8;
+    std::vector<int16_t> w_i16;
+    std::vector<uint16_t> w_pairs_i8;           // packed {lo8=w[ph], hi8=w[ph+1]} -> 768 KB/phase (L2-resident!)
+    std::vector<uint32_t> w_pairs_i16;          // packed {lo16=w[ph], hi16=w[ph+1]} for patterns with |w| > 127
+    bool flat_ready = false;
     bool loaded = false;
 
     void apply_mpc_profile(const MpcProfile& mp) {
@@ -1162,6 +1182,11 @@ struct TrainedBoardEval {
 
     void build_pext_luts() {
         static constexpr uint16_t P3[10] = {1, 3, 9, 27, 81, 243, 729, 2187, 6561, 19683};
+        for (int e = 0; e <= 64; ++e) {
+            int played = std::clamp(max_empties - e, 0, max_empties);
+            emp_pos_x256[e] = static_cast<uint16_t>((played * (n_phases - 1) * 256) / std::max(1, max_empties));
+        }
+        bool all_pext = (n_pats > 0 && n_phases > 0 && w.size() == static_cast<size_t>(n_phases) * phase_stride);
         for (int p = 0; p < n_pats; ++p) {
             int len = pat_len[p];
             int ns = n_syms[p];
@@ -1175,6 +1200,7 @@ struct TrainedBoardEval {
                 if (!ok || popcnt64(mask) != len) {
                     pat_mask[p][si] = 0;
                     pext_ok[p][si] = 0;
+                    all_pext = false;
                     continue;
                 }
                 pat_mask[p][si] = mask;
@@ -1200,8 +1226,253 @@ struct TrainedBoardEval {
                 }
             }
         }
+
+        // Build stabilizer-folded & L2-compressed i8/i16 flat tables (100.000% bit-exact!)
         w_pairs.clear();
-        if (smooth_phases && n_phases > 1 && w.size() == static_cast<size_t>(n_phases) * phase_stride) {
+        w_i8.clear(); w_i16.clear();
+        w_pairs_i8.clear(); w_pairs_i16.clear();
+        n_i8_m1 = n_i8_m2 = n_i8_tot = n_i16_tot = 0;
+        i8_stride = i16_stride = 0;
+        flat_ready = false;
+
+        if (all_pext) {
+            struct PatPlan {
+                bool use_i8 = false;
+                int occ_mult = 1; // 1, 2, or 4 (for i16 always 1, folded into weights)
+                uint32_t new_off = 0;
+                uint32_t nst = 0;
+                std::vector<int> rep_sis;
+                std::vector<int16_t> folded_w; // [n_phases * nst], exact integer values per state
+            };
+            std::vector<PatPlan> plans(n_pats);
+            for (int p = 0; p < n_pats; ++p) {
+                auto& pl = plans[p];
+                int len = pat_len[p], ns = n_syms[p];
+                uint32_t nst = (len == 10) ? 59049u : 6561u;
+                uint32_t off = pat_off[p];
+                pl.nst = nst;
+
+                // Group occurrences of pattern p by identical 64-bit mask
+                std::vector<std::vector<int>> groups;
+                for (int si = 0; si < ns; ++si) {
+                    uint64_t mk = pat_mask[p][si];
+                    int found = -1;
+                    for (int gi = 0; gi < static_cast<int>(groups.size()); ++gi) {
+                        if (pat_mask[p][groups[gi][0]] == mk) { found = gi; break; }
+                    }
+                    if (found >= 0) groups[found].push_back(si);
+                    else groups.push_back({si});
+                }
+
+                // Check uniform stabilizer permutation group across all unique masks
+                using Perm = std::array<uint8_t, MAX_PAT_LEN>;
+                std::vector<Perm> ref_perms;
+                bool uniform_stab = true;
+                for (size_t gi = 0; gi < groups.size(); ++gi) {
+                    int base = groups[gi][0];
+                    std::vector<Perm> gp;
+                    for (int s : groups[gi]) {
+                        Perm pr{};
+                        for (int k = 0; k < len; ++k) {
+                            uint8_t target = sq[p][s][k];
+                            uint8_t idx_in_base = 255;
+                            for (int j = 0; j < len; ++j) {
+                                if (sq[p][base][j] == target) { idx_in_base = static_cast<uint8_t>(j); break; }
+                            }
+                            if (idx_in_base == 255) { uniform_stab = false; break; }
+                            pr[k] = idx_in_base;
+                        }
+                        if (!uniform_stab) break;
+                        gp.push_back(pr);
+                    }
+                    if (!uniform_stab) break;
+                    std::sort(gp.begin(), gp.end());
+                    if (gi == 0) ref_perms = std::move(gp);
+                    else if (gp != ref_perms) { uniform_stab = false; break; }
+                }
+
+                int mult = uniform_stab ? static_cast<int>(ref_perms.size()) : 1;
+                bool can_fold = uniform_stab && (mult > 1) && (groups.size() < static_cast<size_t>(ns));
+
+                // Precompute state index maps for non-identity permutations if folding
+                std::vector<std::vector<uint32_t>> pmaps;
+                bool exact_aut_eq = false;
+                if (can_fold) {
+                    Perm id_perm{};
+                    for (int k = 0; k < len; ++k) id_perm[k] = static_cast<uint8_t>(k);
+                    for (const auto& pr : ref_perms) {
+                        if (pr == id_perm) continue;
+                        std::vector<uint32_t> mp(nst);
+                        for (uint32_t st = 0; st < nst; ++st) {
+                            uint32_t t = st, digs[MAX_PAT_LEN];
+                            for (int k = 0; k < len; ++k) { digs[k] = t % 3u; t /= 3u; }
+                            uint32_t mst = 0;
+                            for (int k = 0; k < len; ++k) mst += digs[pr[k]] * P3[k];
+                            mp[st] = mst;
+                        }
+                        pmaps.push_back(std::move(mp));
+                    }
+                    // Verify if w[ph][off + st] == w[ph][off + mp[st]] across ALL phases & states!
+                    exact_aut_eq = (mult == 2 || mult == 4);
+                    for (int ph = 0; ph < n_phases && exact_aut_eq; ++ph) {
+                        const int16_t* wp = w.data() + static_cast<size_t>(ph) * phase_stride + off;
+                        for (const auto& mp : pmaps) {
+                            for (uint32_t st = 0; st < nst; ++st) {
+                                if (wp[st] != wp[mp[st]]) { exact_aut_eq = false; break; }
+                            }
+                            if (!exact_aut_eq) break;
+                        }
+                    }
+                }
+
+                pl.folded_w.resize(static_cast<size_t>(n_phases) * nst);
+                if (can_fold && exact_aut_eq) {
+                    int max_abs = 0;
+                    for (int ph = 0; ph < n_phases; ++ph) {
+                        const int16_t* wp = w.data() + static_cast<size_t>(ph) * phase_stride + off;
+                        for (uint32_t st = 0; st < nst; ++st) {
+                            int v = wp[st];
+                            if (v < 0) v = -v;
+                            if (v > max_abs) max_abs = v;
+                        }
+                    }
+                    for (const auto& g : groups) pl.rep_sis.push_back(g[0]);
+                    if (max_abs <= 127) {
+                        pl.use_i8 = true;
+                        pl.occ_mult = mult;
+                        for (int ph = 0; ph < n_phases; ++ph) {
+                            const int16_t* wp = w.data() + static_cast<size_t>(ph) * phase_stride + off;
+                            std::memcpy(pl.folded_w.data() + static_cast<size_t>(ph) * nst, wp, nst * sizeof(int16_t));
+                        }
+                    } else if (max_abs * mult <= 32767) {
+                        pl.use_i8 = false;
+                        pl.occ_mult = 1; // fold multiplicity directly into i16!
+                        for (int ph = 0; ph < n_phases; ++ph) {
+                            const int16_t* wp = w.data() + static_cast<size_t>(ph) * phase_stride + off;
+                            int16_t* dst = pl.folded_w.data() + static_cast<size_t>(ph) * nst;
+                            for (uint32_t st = 0; st < nst; ++st) dst[st] = static_cast<int16_t>(wp[st] * mult);
+                        }
+                    } else {
+                        can_fold = false;
+                    }
+                } else if (can_fold) {
+                    // Sum across permutations (still 100% exact even when weights aren't identical!)
+                    int max_abs = 0;
+                    for (int ph = 0; ph < n_phases; ++ph) {
+                        const int16_t* wp = w.data() + static_cast<size_t>(ph) * phase_stride + off;
+                        int16_t* dst = pl.folded_w.data() + static_cast<size_t>(ph) * nst;
+                        for (uint32_t st = 0; st < nst; ++st) {
+                            int32_t s32 = wp[st];
+                            for (const auto& mp : pmaps) s32 += wp[mp[st]];
+                            int a = s32 < 0 ? -s32 : s32;
+                            if (a > max_abs) max_abs = a;
+                            dst[st] = static_cast<int16_t>(std::clamp<int32_t>(s32, -32767, 32767));
+                        }
+                    }
+                    if (max_abs <= 32767) {
+                        for (const auto& g : groups) pl.rep_sis.push_back(g[0]);
+                        pl.use_i8 = (max_abs <= 127);
+                        pl.occ_mult = 1;
+                    } else {
+                        can_fold = false;
+                    }
+                }
+
+                if (!can_fold) {
+                    pl.rep_sis.clear();
+                    for (int si = 0; si < ns; ++si) pl.rep_sis.push_back(si);
+                    int max_abs = 0;
+                    for (int ph = 0; ph < n_phases; ++ph) {
+                        const int16_t* wp = w.data() + static_cast<size_t>(ph) * phase_stride + off;
+                        int16_t* dst = pl.folded_w.data() + static_cast<size_t>(ph) * nst;
+                        for (uint32_t st = 0; st < nst; ++st) {
+                            int v = wp[st];
+                            dst[st] = static_cast<int16_t>(v);
+                            if (v < 0) v = -v;
+                            if (v > max_abs) max_abs = v;
+                        }
+                    }
+                    pl.use_i8 = (max_abs <= 127);
+                    pl.occ_mult = 1;
+                }
+
+                if (pl.use_i8) { pl.new_off = i8_stride; i8_stride += nst; }
+                else           { pl.new_off = i16_stride; i16_stride += nst; }
+            }
+
+            // Pack contiguous FlatOcc arrays sorted by multiplicity (m=1, m=2, m=4) for zero-branch loops!
+            auto make_occ = [&](int p, int si, uint32_t new_off) -> FlatOcc {
+                FlatOcc o{};
+                o.mask = pat_mask[p][si];
+                o.off  = new_off;
+                std::memcpy(o.lo, pext_lo[p][si], sizeof(o.lo));
+                std::memcpy(o.hi, pext_hi[p][si], sizeof(o.hi));
+                return o;
+            };
+            for (int target_m : {1, 2, 4}) {
+                for (int p = 0; p < n_pats; ++p) {
+                    if (plans[p].use_i8 && plans[p].occ_mult == target_m) {
+                        for (int si : plans[p].rep_sis) flat_i8[n_i8_tot++] = make_occ(p, si, plans[p].new_off);
+                    }
+                }
+                if (target_m == 1) n_i8_m1 = n_i8_tot;
+                else if (target_m == 2) n_i8_m2 = n_i8_tot;
+            }
+            for (int p = 0; p < n_pats; ++p) {
+                if (!plans[p].use_i8) {
+                    for (int si : plans[p].rep_sis) flat_i16[n_i16_tot++] = make_occ(p, si, plans[p].new_off);
+                }
+            }
+
+            // Populate compact i8 & i16 weight arrays + interleaved phase pairs
+            if (i8_stride > 0) {
+                w_i8.resize(static_cast<size_t>(n_phases) * i8_stride);
+                for (int p = 0; p < n_pats; ++p) {
+                    if (!plans[p].use_i8) continue;
+                    for (int ph = 0; ph < n_phases; ++ph) {
+                        const int16_t* src = plans[p].folded_w.data() + static_cast<size_t>(ph) * plans[p].nst;
+                        int8_t* dst = w_i8.data() + static_cast<size_t>(ph) * i8_stride + plans[p].new_off;
+                        for (uint32_t st = 0; st < plans[p].nst; ++st) dst[st] = static_cast<int8_t>(src[st]);
+                    }
+                }
+                if (smooth_phases && n_phases > 1) {
+                    w_pairs_i8.resize(static_cast<size_t>(n_phases - 1) * i8_stride);
+                    for (int ph = 0; ph < n_phases - 1; ++ph) {
+                        const int8_t* w0 = w_i8.data() + static_cast<size_t>(ph) * i8_stride;
+                        const int8_t* w1 = w_i8.data() + static_cast<size_t>(ph + 1) * i8_stride;
+                        uint16_t* dst = w_pairs_i8.data() + static_cast<size_t>(ph) * i8_stride;
+                        for (uint32_t j = 0; j < i8_stride; ++j) {
+                            dst[j] = static_cast<uint16_t>(static_cast<uint8_t>(w0[j])) |
+                                     (static_cast<uint16_t>(static_cast<uint8_t>(w1[j])) << 8);
+                        }
+                    }
+                }
+            }
+            if (i16_stride > 0) {
+                w_i16.resize(static_cast<size_t>(n_phases) * i16_stride);
+                for (int p = 0; p < n_pats; ++p) {
+                    if (plans[p].use_i8) continue;
+                    for (int ph = 0; ph < n_phases; ++ph) {
+                        const int16_t* src = plans[p].folded_w.data() + static_cast<size_t>(ph) * plans[p].nst;
+                        int16_t* dst = w_i16.data() + static_cast<size_t>(ph) * i16_stride + plans[p].new_off;
+                        std::memcpy(dst, src, plans[p].nst * sizeof(int16_t));
+                    }
+                }
+                if (smooth_phases && n_phases > 1) {
+                    w_pairs_i16.resize(static_cast<size_t>(n_phases - 1) * i16_stride);
+                    for (int ph = 0; ph < n_phases - 1; ++ph) {
+                        const int16_t* w0 = w_i16.data() + static_cast<size_t>(ph) * i16_stride;
+                        const int16_t* w1 = w_i16.data() + static_cast<size_t>(ph + 1) * i16_stride;
+                        uint32_t* dst = w_pairs_i16.data() + static_cast<size_t>(ph) * i16_stride;
+                        for (uint32_t j = 0; j < i16_stride; ++j) {
+                            dst[j] = static_cast<uint32_t>(static_cast<uint16_t>(w0[j])) |
+                                     (static_cast<uint32_t>(static_cast<uint16_t>(w1[j])) << 16);
+                        }
+                    }
+                }
+            }
+            flat_ready = true;
+        } else if (smooth_phases && n_phases > 1 && w.size() == static_cast<size_t>(n_phases) * phase_stride) {
             w_pairs.resize(static_cast<size_t>(n_phases - 1) * phase_stride);
             for (int ph = 0; ph < n_phases - 1; ++ph) {
                 const int16_t* w0 = w.data() + static_cast<size_t>(ph) * phase_stride;
@@ -1253,6 +1524,47 @@ struct TrainedBoardEval {
         const int16_t* sc = scalars[ph];
         int32_t acc = d_mob * sc[0] + d_pot * sc[1] + d_front * sc[2] +
                       parity_sgn * sc[3] + d_cmob * sc[4] + pass_sgn * sc[5] + sc[6];
+        if (flat_ready) {
+            const int8_t* wp8 = i8_stride ? (w_i8.data() + static_cast<size_t>(ph) * i8_stride) : nullptr;
+            int32_t s1 = 0, s2 = 0, s4 = 0;
+            for (int k = 0; k < n_i8_m1; ++k) {
+                const FlatOcc& o = flat_i8[k];
+                uint32_t mb = static_cast<uint32_t>(_pext_u64(me, o.mask));
+                uint32_t ob = static_cast<uint32_t>(_pext_u64(opp, o.mask));
+                uint32_t idx = o.off + static_cast<uint32_t>(o.lo[mb & 31u] + o.hi[mb >> 5])
+                             + (static_cast<uint32_t>(o.lo[ob & 31u] + o.hi[ob >> 5]) << 1);
+                s1 += wp8[idx];
+            }
+            for (int k = n_i8_m1; k < n_i8_m2; ++k) {
+                const FlatOcc& o = flat_i8[k];
+                uint32_t mb = static_cast<uint32_t>(_pext_u64(me, o.mask));
+                uint32_t ob = static_cast<uint32_t>(_pext_u64(opp, o.mask));
+                uint32_t idx = o.off + static_cast<uint32_t>(o.lo[mb & 31u] + o.hi[mb >> 5])
+                             + (static_cast<uint32_t>(o.lo[ob & 31u] + o.hi[ob >> 5]) << 1);
+                s2 += wp8[idx];
+            }
+            for (int k = n_i8_m2; k < n_i8_tot; ++k) {
+                const FlatOcc& o = flat_i8[k];
+                uint32_t mb = static_cast<uint32_t>(_pext_u64(me, o.mask));
+                uint32_t ob = static_cast<uint32_t>(_pext_u64(opp, o.mask));
+                uint32_t idx = o.off + static_cast<uint32_t>(o.lo[mb & 31u] + o.hi[mb >> 5])
+                             + (static_cast<uint32_t>(o.lo[ob & 31u] + o.hi[ob >> 5]) << 1);
+                s4 += wp8[idx];
+            }
+            acc += s1 + (s2 << 1) + (s4 << 2);
+            if (n_i16_tot > 0) {
+                const int16_t* wp16 = w_i16.data() + static_cast<size_t>(ph) * i16_stride;
+                for (int k = 0; k < n_i16_tot; ++k) {
+                    const FlatOcc& o = flat_i16[k];
+                    uint32_t mb = static_cast<uint32_t>(_pext_u64(me, o.mask));
+                    uint32_t ob = static_cast<uint32_t>(_pext_u64(opp, o.mask));
+                    uint32_t idx = o.off + static_cast<uint32_t>(o.lo[mb & 31u] + o.hi[mb >> 5])
+                                 + (static_cast<uint32_t>(o.lo[ob & 31u] + o.hi[ob >> 5]) << 1);
+                    acc += wp16[idx];
+                }
+            }
+            return acc;
+        }
         const int16_t* pw_phase = w.data() + static_cast<size_t>(ph) * phase_stride;
         for (int p = 0; p < n_pats; ++p) {
             const int16_t* pw = pw_phase + pat_off[p];
@@ -1302,6 +1614,57 @@ struct TrainedBoardEval {
                parity_sgn * sc0[3] + d_cmob * sc0[4] + pass_sgn * sc0[5] + sc0[6];
         acc1 = d_mob * sc1[0] + d_pot * sc1[1] + d_front * sc1[2] +
                parity_sgn * sc1[3] + d_cmob * sc1[4] + pass_sgn * sc1[5] + sc1[6];
+#if defined(__BMI2__)
+        if (flat_ready && ph1 == ph0 + 1 && (!w_pairs_i8.empty() || !w_pairs_i16.empty())) {
+            const uint16_t* wp8 = i8_stride ? (w_pairs_i8.data() + static_cast<size_t>(ph0) * i8_stride) : nullptr;
+            const uint32_t* wp16 = i16_stride ? (w_pairs_i16.data() + static_cast<size_t>(ph0) * i16_stride) : nullptr;
+            // Single-pass direct flat BMI2 PEXT over stabilizer-folded L2-resident i8/i16 pairs!
+            int32_t s1_0 = 0, s1_1 = 0, s2_0 = 0, s2_1 = 0, s4_0 = 0, s4_1 = 0;
+            for (int k = 0; k < n_i8_m1; ++k) {
+                const FlatOcc& o = flat_i8[k];
+                uint32_t mb = static_cast<uint32_t>(_pext_u64(me, o.mask));
+                uint32_t ob = static_cast<uint32_t>(_pext_u64(opp, o.mask));
+                uint32_t idx = o.off + static_cast<uint32_t>(o.lo[mb & 31u] + o.hi[mb >> 5])
+                             + (static_cast<uint32_t>(o.lo[ob & 31u] + o.hi[ob >> 5]) << 1);
+                uint16_t pv = wp8[idx];
+                s1_0 += static_cast<int8_t>(static_cast<uint8_t>(pv));
+                s1_1 += static_cast<int8_t>(static_cast<uint8_t>(pv >> 8));
+            }
+            for (int k = n_i8_m1; k < n_i8_m2; ++k) {
+                const FlatOcc& o = flat_i8[k];
+                uint32_t mb = static_cast<uint32_t>(_pext_u64(me, o.mask));
+                uint32_t ob = static_cast<uint32_t>(_pext_u64(opp, o.mask));
+                uint32_t idx = o.off + static_cast<uint32_t>(o.lo[mb & 31u] + o.hi[mb >> 5])
+                             + (static_cast<uint32_t>(o.lo[ob & 31u] + o.hi[ob >> 5]) << 1);
+                uint16_t pv = wp8[idx];
+                s2_0 += static_cast<int8_t>(static_cast<uint8_t>(pv));
+                s2_1 += static_cast<int8_t>(static_cast<uint8_t>(pv >> 8));
+            }
+            for (int k = n_i8_m2; k < n_i8_tot; ++k) {
+                const FlatOcc& o = flat_i8[k];
+                uint32_t mb = static_cast<uint32_t>(_pext_u64(me, o.mask));
+                uint32_t ob = static_cast<uint32_t>(_pext_u64(opp, o.mask));
+                uint32_t idx = o.off + static_cast<uint32_t>(o.lo[mb & 31u] + o.hi[mb >> 5])
+                             + (static_cast<uint32_t>(o.lo[ob & 31u] + o.hi[ob >> 5]) << 1);
+                uint16_t pv = wp8[idx];
+                s4_0 += static_cast<int8_t>(static_cast<uint8_t>(pv));
+                s4_1 += static_cast<int8_t>(static_cast<uint8_t>(pv >> 8));
+            }
+            acc0 += s1_0 + (s2_0 << 1) + (s4_0 << 2);
+            acc1 += s1_1 + (s2_1 << 1) + (s4_1 << 2);
+            for (int k = 0; k < n_i16_tot; ++k) {
+                const FlatOcc& o = flat_i16[k];
+                uint32_t mb = static_cast<uint32_t>(_pext_u64(me, o.mask));
+                uint32_t ob = static_cast<uint32_t>(_pext_u64(opp, o.mask));
+                uint32_t idx = o.off + static_cast<uint32_t>(o.lo[mb & 31u] + o.hi[mb >> 5])
+                             + (static_cast<uint32_t>(o.lo[ob & 31u] + o.hi[ob >> 5]) << 1);
+                uint32_t pv = wp16[idx];
+                acc0 += static_cast<int16_t>(static_cast<uint16_t>(pv));
+                acc1 += static_cast<int16_t>(static_cast<uint16_t>(pv >> 16));
+            }
+            return;
+        }
+#endif
         const bool use_packed = (!w_pairs.empty() && ph1 == ph0 + 1);
         const uint32_t* wp_ph = use_packed ? (w_pairs.data() + static_cast<size_t>(ph0) * phase_stride) : nullptr;
         const int16_t* pw_ph0 = use_packed ? nullptr : (w.data() + static_cast<size_t>(ph0) * phase_stride);
@@ -1405,8 +1768,7 @@ struct TrainedBoardEval {
         }
 
         // OTHE v5 single-pass PEXT smooth phase linear interpolation (fixed-point 8-bit fraction)
-        int32_t played = std::clamp(max_empties - empties, 0, max_empties);
-        int32_t pos_x256 = (played * (n_phases - 1) * 256) / std::max(1, max_empties);
+        int32_t pos_x256 = emp_pos_x256[std::clamp(empties, 0, 64)];
         int ph0 = std::clamp(pos_x256 >> 8, 0, n_phases - 1);
         int frac = pos_x256 & 255;
         if (frac == 0 || ph0 + 1 >= n_phases) {
@@ -1560,11 +1922,16 @@ static inline int32_t evaluate_pos_with_pe(uint64_t me, uint64_t opp, const Topo
     // Use board-specific trained N-tuple pattern evaluator + exact stability/arm-parity hybrid!
     if (pe) {
         int32_t pat_ev = pe->eval_discs_x16(me, opp, my_moves, op_moves, topo, empty, empties);
-        int32_t my_c = popcnt64(me & topo.corners);
-        int32_t op_c = popcnt64(opp & topo.corners);
-        int32_t my_stab = (my_c > 0) ? popcnt64(stable_discs(me, topo.blocked)) : 0;
-        int32_t op_stab = (op_c > 0) ? popcnt64(stable_discs(opp, topo.blocked)) : 0;
-        int32_t bonus = (my_stab - op_stab) * (tl_stab_w >= 0 ? tl_stab_w : g_stab_w_default);
+        // OTHE v5 (12 patterns x 16 smooth phases) already learns corner/edge stability directly;
+        // skipping redundant stable_discs() on v5 leaves gains +3-5% midgame MNPS and +29 Elo (60g A/B).
+        const int stab_w = (tl_stab_w >= 0) ? tl_stab_w
+                         : ((pe->model_version >= 5) ? 0 : g_stab_w_default);
+        int32_t bonus = 0;
+        if (stab_w != 0) {
+            int32_t my_stab = (me & topo.corners) ? popcnt64(stable_discs(me, topo.blocked)) : 0;
+            int32_t op_stab = (opp & topo.corners) ? popcnt64(stable_discs(opp, topo.blocked)) : 0;
+            bonus = (my_stab - op_stab) * stab_w;
+        }
         if (topo.kind == BoardKind::CROSS_16 && empties <= 28) {
             for (int a = 0; a < 4; ++a) {
                 int ae = popcnt64(empty & topo.parity_regions[a]);

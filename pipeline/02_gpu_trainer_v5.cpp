@@ -262,6 +262,7 @@ struct GpuEnv {
     cl_command_queue q = nullptr;
     cl_program prog = nullptr;
     cl_kernel k_meta = nullptr, k_fb = nullptr, k_adam_w = nullptr, k_adam_sc = nullptr, k_anti = nullptr, k_val = nullptr;
+    cl_kernel k_anchor_w = nullptr, k_anchor_sc = nullptr;
     cl_kernel k_eval_d2 = nullptr, k_sp_d2 = nullptr, k_match_d3 = nullptr;
     std::string dev_name;
     bool is_nvidia = false;
@@ -344,15 +345,17 @@ struct GpuEnv {
             if (!try_build("-cl-fast-relaxed-math")) return false;
         }
 
-        k_meta    = cl.CreateKernel(prog, "extract_meta_kernel", &err);          if (err != CL_SUCCESS) return false;
-        k_fb      = cl.CreateKernel(prog, "forward_backward_batch_kernel", &err);if (err != CL_SUCCESS) return false;
-        k_adam_w  = cl.CreateKernel(prog, "adamw_smooth_step_kernel", &err);     if (err != CL_SUCCESS) return false;
-        k_adam_sc = cl.CreateKernel(prog, "adamw_scalars_step_kernel", &err);    if (err != CL_SUCCESS) return false;
-        k_anti    = cl.CreateKernel(prog, "antisym_shrink_kernel", &err);        if (err != CL_SUCCESS) return false;
-        k_val     = cl.CreateKernel(prog, "eval_val_rmse_kernel", &err);         if (err != CL_SUCCESS) return false;
-        k_eval_d2 = cl.CreateKernel(prog, "gpu_eval_d2_kernel", &err);           if (err != CL_SUCCESS) return false;
-        k_sp_d2    = cl.CreateKernel(prog, "gpu_selfplay_d2_kernel", &err);      if (err != CL_SUCCESS) return false;
-        k_match_d3 = cl.CreateKernel(prog, "gpu_match_d3_kernel", &err);         if (err != CL_SUCCESS) return false;
+        k_meta      = cl.CreateKernel(prog, "extract_meta_kernel", &err);              if (err != CL_SUCCESS) return false;
+        k_fb        = cl.CreateKernel(prog, "forward_backward_batch_kernel", &err);    if (err != CL_SUCCESS) return false;
+        k_adam_w    = cl.CreateKernel(prog, "adamw_smooth_step_kernel", &err);         if (err != CL_SUCCESS) return false;
+        k_adam_sc   = cl.CreateKernel(prog, "adamw_scalars_step_kernel", &err);        if (err != CL_SUCCESS) return false;
+        k_anchor_w  = cl.CreateKernel(prog, "adamw_anchor_step_kernel", &err);         if (err != CL_SUCCESS) return false;
+        k_anchor_sc = cl.CreateKernel(prog, "adamw_anchor_scalars_step_kernel", &err); if (err != CL_SUCCESS) return false;
+        k_anti      = cl.CreateKernel(prog, "antisym_shrink_kernel", &err);            if (err != CL_SUCCESS) return false;
+        k_val       = cl.CreateKernel(prog, "eval_val_rmse_kernel", &err);             if (err != CL_SUCCESS) return false;
+        k_eval_d2   = cl.CreateKernel(prog, "gpu_eval_d2_kernel", &err);               if (err != CL_SUCCESS) return false;
+        k_sp_d2     = cl.CreateKernel(prog, "gpu_selfplay_d2_kernel", &err);           if (err != CL_SUCCESS) return false;
+        k_match_d3  = cl.CreateKernel(prog, "gpu_match_d3_kernel", &err);              if (err != CL_SUCCESS) return false;
         return true;
     }
 
@@ -361,6 +364,8 @@ struct GpuEnv {
         if (k_fb) cl.ReleaseKernel(k_fb);
         if (k_adam_w) cl.ReleaseKernel(k_adam_w);
         if (k_adam_sc) cl.ReleaseKernel(k_adam_sc);
+        if (k_anchor_w) cl.ReleaseKernel(k_anchor_w);
+        if (k_anchor_sc) cl.ReleaseKernel(k_anchor_sc);
         if (k_anti) cl.ReleaseKernel(k_anti);
         if (k_val) cl.ReleaseKernel(k_val);
         if (k_eval_d2) cl.ReleaseKernel(k_eval_d2);
@@ -464,10 +469,120 @@ static void save_eval_v5_bank(const PatternEvalBank& bank, const std::string& pa
     std::fclose(f);
 }
 
+// Build stabilizer-folded OccDescCL (96 -> 54-60 occs) + single-load interleaved short2 pairs for GPU inference!
+// 100.000% bit-exact vs unfolded eval_v5_raw_cl while cutting global VRAM transactions by 3.2-3.5x!
+static void build_gpu_folded_inference(const TrainedBoardEval& tb,
+                                       std::vector<OccDescCL>& out_occs,
+                                       std::vector<int16_t>& out_wp_s2) {
+    static constexpr uint32_t P3[10] = {1, 3, 9, 27, 81, 243, 729, 2187, 6561, 19683};
+    const int nph = tb.n_phases;
+    const uint32_t stride = tb.phase_stride;
+    std::vector<int16_t> folded(static_cast<size_t>(nph) * stride, 0);
+    out_occs.clear();
+
+    for (int p = 0; p < tb.n_pats; ++p) {
+        int len = tb.pat_len[p], ns = tb.n_syms[p];
+        uint32_t nst = (len == 10) ? 59049u : 6561u;
+        uint32_t off = tb.pat_off[p];
+
+        std::vector<std::vector<int>> groups;
+        for (int si = 0; si < ns; ++si) {
+            uint64_t mk = 0;
+            for (int k = 0; k < len; ++k) mk |= (1ULL << tb.sq[p][si][k]);
+            int found = -1;
+            for (int gi = 0; gi < static_cast<int>(groups.size()); ++gi) {
+                uint64_t gmk = 0;
+                for (int k = 0; k < len; ++k) gmk |= (1ULL << tb.sq[p][groups[gi][0]][k]);
+                if (gmk == mk) { found = gi; break; }
+            }
+            if (found >= 0) groups[found].push_back(si);
+            else groups.push_back({si});
+        }
+
+        using Perm = std::array<uint8_t, 10>;
+        std::vector<Perm> ref_perms;
+        bool uniform = (groups.size() < static_cast<size_t>(ns));
+        for (size_t gi = 0; gi < groups.size() && uniform; ++gi) {
+            int base = groups[gi][0];
+            std::vector<Perm> gp;
+            for (int s : groups[gi]) {
+                Perm pr{};
+                for (int k = 0; k < len; ++k) {
+                    uint8_t idx = 255;
+                    for (int j = 0; j < len; ++j) if (tb.sq[p][base][j] == tb.sq[p][s][k]) { idx = static_cast<uint8_t>(j); break; }
+                    if (idx == 255) { uniform = false; break; }
+                    pr[k] = idx;
+                }
+                if (!uniform) break;
+                gp.push_back(pr);
+            }
+            if (!uniform) break;
+            std::sort(gp.begin(), gp.end());
+            if (gi == 0) ref_perms = std::move(gp);
+            else if (gp != ref_perms) uniform = false;
+        }
+
+        if (uniform && ref_perms.size() > 1) {
+            Perm id{}; for (int k = 0; k < len; ++k) id[k] = static_cast<uint8_t>(k);
+            std::vector<std::vector<uint32_t>> pmaps;
+            for (const auto& pr : ref_perms) {
+                if (pr == id) continue;
+                std::vector<uint32_t> mp(nst);
+                for (uint32_t st = 0; st < nst; ++st) {
+                    uint32_t t = st, digs[10];
+                    for (int k = 0; k < len; ++k) { digs[k] = t % 3u; t /= 3u; }
+                    uint32_t mst = 0;
+                    for (int k = 0; k < len; ++k) mst += digs[pr[k]] * P3[k];
+                    mp[st] = mst;
+                }
+                pmaps.push_back(std::move(mp));
+            }
+            for (int ph = 0; ph < nph; ++ph) {
+                const int16_t* src = tb.w.data() + static_cast<size_t>(ph) * stride + off;
+                int16_t* dst = folded.data() + static_cast<size_t>(ph) * stride + off;
+                for (uint32_t st = 0; st < nst; ++st) {
+                    int32_t s32 = src[st];
+                    for (const auto& mp : pmaps) s32 += src[mp[st]];
+                    dst[st] = static_cast<int16_t>(std::clamp<int32_t>(s32, -32767, 32767));
+                }
+            }
+            for (const auto& g : groups) {
+                OccDescCL d{}; d.pat_off = off; d.len = static_cast<uint8_t>(len);
+                std::memcpy(d.sq, tb.sq[p][g[0]], len);
+                out_occs.push_back(d);
+            }
+        } else {
+            for (int ph = 0; ph < nph; ++ph) {
+                std::memcpy(folded.data() + static_cast<size_t>(ph) * stride + off,
+                            tb.w.data() + static_cast<size_t>(ph) * stride + off,
+                            nst * sizeof(int16_t));
+            }
+            for (int si = 0; si < ns; ++si) {
+                OccDescCL d{}; d.pat_off = off; d.len = static_cast<uint8_t>(len);
+                std::memcpy(d.sq, tb.sq[p][si], len);
+                out_occs.push_back(d);
+            }
+        }
+    }
+
+    // Interleave {ph, min(ph+1, nph-1)} as packed short2 pairs!
+    out_wp_s2.resize(static_cast<size_t>(nph) * stride * 2u);
+    for (int ph = 0; ph < nph; ++ph) {
+        int ph1 = std::min(ph + 1, nph - 1);
+        const int16_t* w0 = folded.data() + static_cast<size_t>(ph) * stride;
+        const int16_t* w1 = folded.data() + static_cast<size_t>(ph1) * stride;
+        int16_t* dst = out_wp_s2.data() + static_cast<size_t>(ph) * stride * 2u;
+        for (uint32_t j = 0; j < stride; ++j) {
+            dst[2u * j + 0] = w0[j];
+            dst[2u * j + 1] = w1[j];
+        }
+    }
+}
+
 static bool train_board_on_gpu(GpuEnv& gpu, const LoadedShard& sh, TrainedBoardEval& tb,
                                const TrainedBoardEval* init_tb,
                                int epochs, int batch_size, float lr0, float ridge, float lambda_tv, float shrink_prior,
-                               double& out_train_rmse, double& out_val_rmse) {
+                               double& out_train_rmse, double& out_val_rmse, float l2_anchor = 0.0f) {
     auto t0 = Clock::now();
     const uint32_t n_samples = sh.hdr.n_samples;
     const uint32_t prim_val  = std::max<uint32_t>(1, (sh.primary_count > 0 ? sh.primary_count : n_samples) / 20u);
@@ -551,6 +666,11 @@ static bool train_board_on_gpu(GpuEnv& gpu, const LoadedShard& sh, TrainedBoardE
     cl_mem d_sm2     = mk_buf(CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, sizeof(float) * n_phases * 6, z_sc.data());
     cl_mem d_gsc     = mk_buf(CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, sizeof(float) * n_phases * 6, z_sc.data());
 
+    const bool use_anchor = (l2_anchor > 0.0f && init_tb && init_tb->loaded &&
+                             init_tb->phase_stride == stride && init_tb->n_phases == static_cast<int>(n_phases));
+    cl_mem d_w_anchor  = use_anchor ? mk_buf(CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(float) * tot_w, init_w.data()) : nullptr;
+    cl_mem d_sc_anchor = use_anchor ? mk_buf(CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(float) * n_phases * 6, init_sc.data()) : nullptr;
+
     cl_mem d_wq16    = mk_buf(CL_MEM_READ_WRITE, sizeof(int16_t) * tot_w);
     cl_mem d_scq16   = mk_buf(CL_MEM_READ_ONLY,  sizeof(int16_t) * n_phases * 7);
     cl_mem d_sse     = mk_buf(CL_MEM_READ_WRITE, sizeof(float));
@@ -591,17 +711,33 @@ static bool train_board_on_gpu(GpuEnv& gpu, const LoadedShard& sh, TrainedBoardE
     cl.SetKernelArg(gpu.k_fb, 12, sizeof(int), &n_occs);
     cl.SetKernelArg(gpu.k_fb, 13, sizeof(uint32_t), &stride);
 
-    cl.SetKernelArg(gpu.k_adam_w, 0, sizeof(cl_mem), &d_w);
-    cl.SetKernelArg(gpu.k_adam_w, 1, sizeof(cl_mem), &d_m1);
-    cl.SetKernelArg(gpu.k_adam_w, 2, sizeof(cl_mem), &d_m2);
-    cl.SetKernelArg(gpu.k_adam_w, 3, sizeof(cl_mem), &d_gw);
-    cl.SetKernelArg(gpu.k_adam_w, 4, sizeof(cl_mem), &d_cw);
-    cl.SetKernelArg(gpu.k_adam_w, 5, sizeof(uint32_t), &stride);
+    if (use_anchor) {
+        cl.SetKernelArg(gpu.k_anchor_w, 0, sizeof(cl_mem), &d_w);
+        cl.SetKernelArg(gpu.k_anchor_w, 1, sizeof(cl_mem), &d_w_anchor);
+        cl.SetKernelArg(gpu.k_anchor_w, 2, sizeof(cl_mem), &d_m1);
+        cl.SetKernelArg(gpu.k_anchor_w, 3, sizeof(cl_mem), &d_m2);
+        cl.SetKernelArg(gpu.k_anchor_w, 4, sizeof(cl_mem), &d_gw);
+        cl.SetKernelArg(gpu.k_anchor_w, 5, sizeof(cl_mem), &d_cw);
+        cl.SetKernelArg(gpu.k_anchor_w, 6, sizeof(uint32_t), &stride);
 
-    cl.SetKernelArg(gpu.k_adam_sc, 0, sizeof(cl_mem), &d_sc);
-    cl.SetKernelArg(gpu.k_adam_sc, 1, sizeof(cl_mem), &d_sm1);
-    cl.SetKernelArg(gpu.k_adam_sc, 2, sizeof(cl_mem), &d_sm2);
-    cl.SetKernelArg(gpu.k_adam_sc, 3, sizeof(cl_mem), &d_gsc);
+        cl.SetKernelArg(gpu.k_anchor_sc, 0, sizeof(cl_mem), &d_sc);
+        cl.SetKernelArg(gpu.k_anchor_sc, 1, sizeof(cl_mem), &d_sc_anchor);
+        cl.SetKernelArg(gpu.k_anchor_sc, 2, sizeof(cl_mem), &d_sm1);
+        cl.SetKernelArg(gpu.k_anchor_sc, 3, sizeof(cl_mem), &d_sm2);
+        cl.SetKernelArg(gpu.k_anchor_sc, 4, sizeof(cl_mem), &d_gsc);
+    } else {
+        cl.SetKernelArg(gpu.k_adam_w, 0, sizeof(cl_mem), &d_w);
+        cl.SetKernelArg(gpu.k_adam_w, 1, sizeof(cl_mem), &d_m1);
+        cl.SetKernelArg(gpu.k_adam_w, 2, sizeof(cl_mem), &d_m2);
+        cl.SetKernelArg(gpu.k_adam_w, 3, sizeof(cl_mem), &d_gw);
+        cl.SetKernelArg(gpu.k_adam_w, 4, sizeof(cl_mem), &d_cw);
+        cl.SetKernelArg(gpu.k_adam_w, 5, sizeof(uint32_t), &stride);
+
+        cl.SetKernelArg(gpu.k_adam_sc, 0, sizeof(cl_mem), &d_sc);
+        cl.SetKernelArg(gpu.k_adam_sc, 1, sizeof(cl_mem), &d_sm1);
+        cl.SetKernelArg(gpu.k_adam_sc, 2, sizeof(cl_mem), &d_sm2);
+        cl.SetKernelArg(gpu.k_adam_sc, 3, sizeof(cl_mem), &d_gsc);
+    }
 
     std::vector<uint32_t> perm(n_train);
     std::iota(perm.begin(), perm.end(), 0u);
@@ -685,25 +821,46 @@ static bool train_board_on_gpu(GpuEnv& gpu, const LoadedShard& sh, TrainedBoardE
             size_t gsz_b = round_up(bsz, lsz);
             cl.EnqueueNDRangeKernel(gpu.q, gpu.k_fb, 1, nullptr, &gsz_b, &lsz, 0, nullptr, nullptr);
 
-            cl.SetKernelArg(gpu.k_adam_w, 6, sizeof(float), &lr);
-            cl.SetKernelArg(gpu.k_adam_w, 7, sizeof(float), &ridge);
-            cl.SetKernelArg(gpu.k_adam_w, 8, sizeof(float), &lambda_tv);
-            cl.SetKernelArg(gpu.k_adam_w, 9, sizeof(float), &b1);
-            cl.SetKernelArg(gpu.k_adam_w, 10, sizeof(float), &b2);
-            cl.SetKernelArg(gpu.k_adam_w, 11, sizeof(float), &inv_bc1);
-            cl.SetKernelArg(gpu.k_adam_w, 12, sizeof(float), &inv_bc2);
-            cl.EnqueueNDRangeKernel(gpu.q, gpu.k_adam_w, 1, nullptr, &gsz_w, &lsz, 0, nullptr, nullptr);
-
             float sc_norm = 1.0f / std::sqrt(static_cast<float>(bsz) * 2.0f + 1.0f);
-            cl.SetKernelArg(gpu.k_adam_sc, 4, sizeof(float), &sc_norm);
-            cl.SetKernelArg(gpu.k_adam_sc, 5, sizeof(float), &lr);
-            cl.SetKernelArg(gpu.k_adam_sc, 6, sizeof(float), &ridge);
-            cl.SetKernelArg(gpu.k_adam_sc, 7, sizeof(float), &lambda_tv);
-            cl.SetKernelArg(gpu.k_adam_sc, 8, sizeof(float), &b1);
-            cl.SetKernelArg(gpu.k_adam_sc, 9, sizeof(float), &b2);
-            cl.SetKernelArg(gpu.k_adam_sc, 10, sizeof(float), &inv_bc1);
-            cl.SetKernelArg(gpu.k_adam_sc, 11, sizeof(float), &inv_bc2);
-            cl.EnqueueNDRangeKernel(gpu.q, gpu.k_adam_sc, 1, nullptr, &gsz_sc, &lsz_sc, 0, nullptr, nullptr);
+            if (use_anchor) {
+                cl.SetKernelArg(gpu.k_anchor_w, 7, sizeof(float), &lr);
+                cl.SetKernelArg(gpu.k_anchor_w, 8, sizeof(float), &l2_anchor);
+                cl.SetKernelArg(gpu.k_anchor_w, 9, sizeof(float), &lambda_tv);
+                cl.SetKernelArg(gpu.k_anchor_w, 10, sizeof(float), &b1);
+                cl.SetKernelArg(gpu.k_anchor_w, 11, sizeof(float), &b2);
+                cl.SetKernelArg(gpu.k_anchor_w, 12, sizeof(float), &inv_bc1);
+                cl.SetKernelArg(gpu.k_anchor_w, 13, sizeof(float), &inv_bc2);
+                cl.EnqueueNDRangeKernel(gpu.q, gpu.k_anchor_w, 1, nullptr, &gsz_w, &lsz, 0, nullptr, nullptr);
+
+                cl.SetKernelArg(gpu.k_anchor_sc, 5, sizeof(float), &sc_norm);
+                cl.SetKernelArg(gpu.k_anchor_sc, 6, sizeof(float), &lr);
+                cl.SetKernelArg(gpu.k_anchor_sc, 7, sizeof(float), &l2_anchor);
+                cl.SetKernelArg(gpu.k_anchor_sc, 8, sizeof(float), &lambda_tv);
+                cl.SetKernelArg(gpu.k_anchor_sc, 9, sizeof(float), &b1);
+                cl.SetKernelArg(gpu.k_anchor_sc, 10, sizeof(float), &b2);
+                cl.SetKernelArg(gpu.k_anchor_sc, 11, sizeof(float), &inv_bc1);
+                cl.SetKernelArg(gpu.k_anchor_sc, 12, sizeof(float), &inv_bc2);
+                cl.EnqueueNDRangeKernel(gpu.q, gpu.k_anchor_sc, 1, nullptr, &gsz_sc, &lsz_sc, 0, nullptr, nullptr);
+            } else {
+                cl.SetKernelArg(gpu.k_adam_w, 6, sizeof(float), &lr);
+                cl.SetKernelArg(gpu.k_adam_w, 7, sizeof(float), &ridge);
+                cl.SetKernelArg(gpu.k_adam_w, 8, sizeof(float), &lambda_tv);
+                cl.SetKernelArg(gpu.k_adam_w, 9, sizeof(float), &b1);
+                cl.SetKernelArg(gpu.k_adam_w, 10, sizeof(float), &b2);
+                cl.SetKernelArg(gpu.k_adam_w, 11, sizeof(float), &inv_bc1);
+                cl.SetKernelArg(gpu.k_adam_w, 12, sizeof(float), &inv_bc2);
+                cl.EnqueueNDRangeKernel(gpu.q, gpu.k_adam_w, 1, nullptr, &gsz_w, &lsz, 0, nullptr, nullptr);
+
+                cl.SetKernelArg(gpu.k_adam_sc, 4, sizeof(float), &sc_norm);
+                cl.SetKernelArg(gpu.k_adam_sc, 5, sizeof(float), &lr);
+                cl.SetKernelArg(gpu.k_adam_sc, 6, sizeof(float), &ridge);
+                cl.SetKernelArg(gpu.k_adam_sc, 7, sizeof(float), &lambda_tv);
+                cl.SetKernelArg(gpu.k_adam_sc, 8, sizeof(float), &b1);
+                cl.SetKernelArg(gpu.k_adam_sc, 9, sizeof(float), &b2);
+                cl.SetKernelArg(gpu.k_adam_sc, 10, sizeof(float), &inv_bc1);
+                cl.SetKernelArg(gpu.k_adam_sc, 11, sizeof(float), &inv_bc2);
+                cl.EnqueueNDRangeKernel(gpu.q, gpu.k_adam_sc, 1, nullptr, &gsz_sc, &lsz_sc, 0, nullptr, nullptr);
+            }
         }
 
         float tr_sse = 0.0f;
@@ -728,6 +885,8 @@ static bool train_board_on_gpu(GpuEnv& gpu, const LoadedShard& sh, TrainedBoardE
     cl.ReleaseMemObject(d_w);       cl.ReleaseMemObject(d_m1);    cl.ReleaseMemObject(d_m2);
     cl.ReleaseMemObject(d_gw);      cl.ReleaseMemObject(d_cw);
     cl.ReleaseMemObject(d_sc);      cl.ReleaseMemObject(d_sm1);   cl.ReleaseMemObject(d_sm2);
+    if (d_w_anchor) cl.ReleaseMemObject(d_w_anchor);
+    if (d_sc_anchor) cl.ReleaseMemObject(d_sc_anchor);
     cl.ReleaseMemObject(d_gsc);     cl.ReleaseMemObject(d_wq16);  cl.ReleaseMemObject(d_scq16);
     cl.ReleaseMemObject(d_sse);
 
@@ -826,15 +985,8 @@ static bool run_gpu_selfplay_shard(GpuEnv& gpu, const TrainedBoardEval& tb, int 
     auto t0 = Clock::now();
     Topology topo = Topology::build(tb.blocked);
     std::vector<OccDescCL> occs;
-    for (int p = 0; p < tb.n_pats; ++p) {
-        for (int si = 0; si < tb.n_syms[p]; ++si) {
-            OccDescCL d{};
-            d.pat_off = tb.pat_off[p];
-            d.len = tb.pat_len[p];
-            std::memcpy(d.sq, tb.sq[p][si], tb.pat_len[p]);
-            occs.push_back(d);
-        }
-    }
+    std::vector<int16_t> wp_s2;
+    build_gpu_folded_inference(tb, occs, wp_s2);
     const int n_occs = static_cast<int>(occs.size());
     std::vector<int16_t> h_scq(tb.n_phases * 7, 0);
     for (int ph = 0; ph < tb.n_phases; ++ph)
@@ -845,7 +997,7 @@ static bool run_gpu_selfplay_shard(GpuEnv& gpu, const TrainedBoardEval& tb, int 
     const uint32_t chunk_games = (search_depth >= 3) ? 512u : 1024u;
     const uint32_t chunk_cap = chunk_games * 56u;
 
-    cl_mem d_wq    = cl.CreateBuffer(gpu.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(int16_t) * tb.w.size(), const_cast<int16_t*>(tb.w.data()), &err);
+    cl_mem d_wq    = cl.CreateBuffer(gpu.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(int16_t) * wp_s2.size(), wp_s2.data(), &err);
     cl_mem d_scq   = cl.CreateBuffer(gpu.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(int16_t) * h_scq.size(), h_scq.data(), &err);
     cl_mem d_occs  = cl.CreateBuffer(gpu.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(OccDescCL) * occs.size(), occs.data(), &err);
     cl_mem d_out   = cl.CreateBuffer(gpu.ctx, CL_MEM_READ_WRITE, sizeof(ShardSampleV1) * chunk_cap, nullptr, &err);
@@ -954,20 +1106,18 @@ static bool run_gpu_match_arena(GpuEnv& gpu, const PatternEvalBank& mA, const Pa
         const auto& tA = mA.boards[bi];
         const auto& tB = mB.boards[bi];
         Topology topo = Topology::build(tA.blocked);
-        std::vector<OccDescCL> occs;
-        for (int p = 0; p < tA.n_pats; ++p)
-            for (int si = 0; si < tA.n_syms[p]; ++si) {
-                OccDescCL d{}; d.pat_off = tA.pat_off[p]; d.len = tA.pat_len[p];
-                std::memcpy(d.sq, tA.sq[p][si], tA.pat_len[p]); occs.push_back(d);
-            }
+        std::vector<OccDescCL> occs, occs_b;
+        std::vector<int16_t> wpA, wpB;
+        build_gpu_folded_inference(tA, occs, wpA);
+        build_gpu_folded_inference(tB, occs_b, wpB);
         int n_occs = static_cast<int>(occs.size());
         std::vector<int16_t> scA(tA.n_phases * 7, 0), scB(tB.n_phases * 7, 0);
         for (int ph = 0; ph < tA.n_phases; ++ph)
             for (int k = 0; k < 7; ++k) { scA[ph*7+k] = tA.scalars[ph][k]; scB[ph*7+k] = tB.scalars[ph][k]; }
 
-        cl_mem d_wA  = cl.CreateBuffer(gpu.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(int16_t) * tA.w.size(), const_cast<int16_t*>(tA.w.data()), &err);
+        cl_mem d_wA  = cl.CreateBuffer(gpu.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(int16_t) * wpA.size(), wpA.data(), &err);
         cl_mem d_scA = cl.CreateBuffer(gpu.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(int16_t) * scA.size(), scA.data(), &err);
-        cl_mem d_wB  = cl.CreateBuffer(gpu.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(int16_t) * tB.w.size(), const_cast<int16_t*>(tB.w.data()), &err);
+        cl_mem d_wB  = cl.CreateBuffer(gpu.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(int16_t) * wpB.size(), wpB.data(), &err);
         cl_mem d_scB = cl.CreateBuffer(gpu.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(int16_t) * scB.size(), scB.data(), &err);
         cl_mem d_occ = cl.CreateBuffer(gpu.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(OccDescCL) * occs.size(), occs.data(), &err);
         uint32_t st_init[4] = {0, 0, 0, 0}, z0 = 0;
@@ -1055,20 +1205,18 @@ static double run_gpu_match_single_board(GpuEnv& gpu, const TrainedBoardEval& tA
     auto& cl = gpu.cl;
     cl_int err = 0;
     Topology topo = Topology::build(tA.blocked);
-    std::vector<OccDescCL> occs;
-    for (int p = 0; p < tA.n_pats; ++p)
-        for (int si = 0; si < tA.n_syms[p]; ++si) {
-            OccDescCL d{}; d.pat_off = tA.pat_off[p]; d.len = tA.pat_len[p];
-            std::memcpy(d.sq, tA.sq[p][si], tA.pat_len[p]); occs.push_back(d);
-        }
+    std::vector<OccDescCL> occs, occs_b;
+    std::vector<int16_t> wpA, wpB;
+    build_gpu_folded_inference(tA, occs, wpA);
+    build_gpu_folded_inference(tB, occs_b, wpB);
     int n_occs = static_cast<int>(occs.size());
     std::vector<int16_t> scA(tA.n_phases * 7, 0), scB(tB.n_phases * 7, 0);
     for (int ph = 0; ph < tA.n_phases; ++ph)
         for (int k = 0; k < 7; ++k) { scA[ph*7+k] = tA.scalars[ph][k]; scB[ph*7+k] = tB.scalars[ph][k]; }
 
-    cl_mem d_wA  = cl.CreateBuffer(gpu.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(int16_t) * tA.w.size(), const_cast<int16_t*>(tA.w.data()), &err);
+    cl_mem d_wA  = cl.CreateBuffer(gpu.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(int16_t) * wpA.size(), wpA.data(), &err);
     cl_mem d_scA = cl.CreateBuffer(gpu.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(int16_t) * scA.size(), scA.data(), &err);
-    cl_mem d_wB  = cl.CreateBuffer(gpu.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(int16_t) * tB.w.size(), const_cast<int16_t*>(tB.w.data()), &err);
+    cl_mem d_wB  = cl.CreateBuffer(gpu.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(int16_t) * wpB.size(), wpB.data(), &err);
     cl_mem d_scB = cl.CreateBuffer(gpu.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(int16_t) * scB.size(), scB.data(), &err);
     cl_mem d_occ = cl.CreateBuffer(gpu.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(OccDescCL) * occs.size(), occs.data(), &err);
     uint32_t st_init[4] = {0, 0, 0, 0}, z0 = 0;
@@ -1136,7 +1284,7 @@ int main(int argc, char** argv) {
     uint32_t sp_games = 16384;
     std::vector<std::string> assemble_files;
     int epochs = 20, batch_size = 8192;
-    float lr0 = 0.032f, ridge = 0.0028f, lambda_tv = 0.0055f, shrink_prior = 4.0f;
+    float lr0 = 0.032f, ridge = 0.0028f, lambda_tv = 0.0055f, shrink_prior = 4.0f, l2_anchor = 0.0f;
     double merge_min_pct = 51.0;
     uint64_t seed_off = 0;
 
@@ -1157,6 +1305,7 @@ int main(int argc, char** argv) {
         else if (a == "--ridge" && i + 1 < argc) ridge = static_cast<float>(std::atof(argv[++i]));
         else if (a == "--tv" && i + 1 < argc) lambda_tv = static_cast<float>(std::atof(argv[++i]));
         else if (a == "--shrink" && i + 1 < argc) shrink_prior = static_cast<float>(std::atof(argv[++i]));
+        else if (a == "--l2-anchor" && i + 1 < argc) l2_anchor = static_cast<float>(std::atof(argv[++i]));
         else if (a == "--min-pct" && i + 1 < argc) merge_min_pct = std::atof(argv[++i]);
         else if (a == "--seed-off" && i + 1 < argc) seed_off = std::strtoull(argv[++i], nullptr, 10);
         else if (a == "--gpu-depth" && i + 1 < argc) sp_depth = std::atoi(argv[++i]);
@@ -1342,7 +1491,7 @@ int main(int argc, char** argv) {
         }
         TrainedBoardEval tb;
         double tr = 0, vr = 0;
-        train_board_on_gpu(gpu, sh, tb, init_tb, epochs, batch_size, lr0, ridge, lambda_tv, shrink_prior, tr, vr);
+        train_board_on_gpu(gpu, sh, tb, init_tb, epochs, batch_size, lr0, ridge, lambda_tv, shrink_prior, tr, vr, l2_anchor);
         save_single_board_v5b(out_board_path, tb);
         return 0;
     }

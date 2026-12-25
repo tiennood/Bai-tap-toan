@@ -68,21 +68,22 @@ Bai-tap-toan/
 │   └── othello_cli.cpp                    # CLI chạy bench / bench-deep / solve / selfplay / perft (hỗ trợ đa sách)
 ├── models/
 │   ├── eval_20xu_v5.bin                   # Trọng số OTHE v5 Gen-2 Soup Champion (36.0 MB, 12 mẫu x 16 pha nội suy mượt, sha256=4e1dd810b8de10b0)
-│   ├── mpc_v5.cfg                         # Bảng Multi-ProbCut nạp động (Z=240,240,240, sha256=f0436953f843daa5)
+│   ├── mpc_v5.cfg                         # Bảng Multi-ProbCut nạp động cho v5 (Z=240,210,210, sha256=169221f38152bd07)
 │   ├── 4hole_v5.bin                       # Sách khai cuộc 4-Hole đã qua cổng 500ms (12,918 thế, sha256=9cc69aaa930b7979)
 │   ├── oct12_v5.bin                       # Sách khai cuộc Octagon-12 đã qua cổng 500ms (12,602 thế, sha256=47eab755b9f86add)
+│   ├── cross_v5.bin                       # Sách khai cuộc Cross-16 D14/D17+EX22 qua cổng 500ms (7,674 thế, sha256=e4423a3f6b47f866)
 │   ├── eval_20xu_v4_hybrid.bin            # Mô hình nền v4_hybrid đối chiếu (11.34 MB)
 │   ├── cross.bin                          # Sách khai cuộc Cross-16 đời v4 đối chiếu (41,634 thế)
 │   └── pipeline_history.json              # Nhật ký kiểm định JSON của pipeline
 └── pipeline/
     ├── kernels/
-    │   └── ntuple_train_v5.cl             # Kernel OpenCL C99 (Joint 16ph AdamW, D2/D3_GPU Self-Play, GPU Match Arena)
+    │   └── ntuple_train_v5.cl             # Kernel OpenCL C99 (Joint 16ph/Anchor AdamW, Folded short2 D3_GPU Self-Play & Match Arena)
     ├── run_pipeline.py                    # Tầng 3: Bộ điều phối liên tục CPU <-> GPU không chạm tay
-    ├── 01_test_simd_exact.cpp             # Kiểm chứng bit-exact: 1M SIMD + 100k Full-Segment Stability + 1M BMI2 PEXT
+    ├── 01_test_simd_exact.cpp             # Kiểm chứng bit-exact: 1M SIMD + 100k Full-Segment Stability + 1M BMI2 PEXT (stabilizer-folded i8/i16)
     ├── 01_dfpn_solver.cpp                 # Bộ giải df-pn (Proof-Number Search) song song
     ├── 02_train_v5.cpp                    # Tầng 1: CPU Producer (D7+EX16 PVS -> SHRD v1) & CPU Trainer OTHE v5
-    ├── 02_gpu_trainer_v5.cpp              # Tầng 2: Host OpenCL nạp động (0 phụ thuộc SDK) + Warm-Start + GPU Linear Model Soup
-    ├── 03_batch_loss_killer_v5.cpp        # Săn trận thua 16 luồng D9+EX16 + EMA Soup Fallback cho OTHE v5
+    ├── 02_gpu_trainer_v5.cpp              # Tầng 2: Host OpenCL nạp động (0 phụ thuộc SDK) + Warm-Start + Anchor Fine-Tune + GPU Linear Soup
+    ├── 03_batch_loss_killer_v5.cpp        # Săn trận thua 16 luồng D9+EX16 + GPU Anchor-AdamW Fine-Tune + EMA Soup Fallback
     ├── 05_calibrate_mpc_v4.cpp            # Hồi quy (a, sigma) ghi trực tiếp ra models/mpc_v5.cfg
     ├── 05_ab_mpc_v4.cpp                   # A/B ngang giờ tự chọn z* ghi trực tiếp vào models/mpc_v5.cfg
     ├── 06_fast_batch_doe.cpp              # Đào sách khai cuộc Batch Minimax DOE (2GB TT, sửa chuẩn khóa hash_book)
@@ -99,15 +100,17 @@ Bai-tap-toan/
 
 | Hạng mục kiểm chứng | Kết quả đo được | Ghi chú |
 |---|---|---|
-| **Bit-exactness (`01_test_simd_exact`)** | **`0/1,000,000` SIMD**, **`0/1,000,000` BMI2 PEXT**, **`0/100,000` Full-Segment Stability** | Tuyệt đối khớp hàm tham chiếu |
+| **Bit-exactness (`01_test_simd_exact`)** | **`0/1,000,000` SIMD**, **`0/1,000,000` BMI2 PEXT** (`v5` & `v4_hybrid`), **`0/100,000` Full-Segment Stability** | Stabilizer-folded `96→54..60` + L2 `i8/i16` không mất bit |
 | **Exactness & WDL (`07_verify_engine`)** | **`PASS (total_err=0)`** (`0/90` EX12..16, `0/18` WDL18..20, `0` salvage/RAII) | `ex_flip = 0` trên mọi giải đấu |
-| **Tốc độ tìm kiếm (`bench` / `bench-deep`)** | **`78.94 MNPS`** (`bench`) / **`129.36 MNPS`** (`bench-deep`) | `4H_ex20 157ms` (`3.6×` vs `main`), `C16_ex20 196ms` (`4.4×`), `4H_ex22 84ms` |
+| **Tốc độ tìm kiếm (`bench` / `bench-deep`)** | **`94.48 MNPS`** (`bench`) / **`130.00 MNPS`** (`bench-deep`) | Midgame `60.1–63.1 MNPS` (`+63–69%`), `Oct_mid38 D19`, `C16_mid34 D20`, `Oct_ex22 169 MNPS` |
+| **Tốc độ GPU OpenCL (RTX 3050 6GB)** | **`847–1,283` ván/s** (`D3_GPU` self-play), **`2.87s`** (`3,072` ván Match), **`0.53s`** (GPU Loss-Killer 8ep) | Folded `short2` 1-load + branchless Kogge-Stone + Anchor-AdamW |
 | **`OTHE v5` Gen-1 vs `v4_hybrid` (480 ván mù `D8+EX16`)** | **`298W-41D-141L` (`66.4%`, `+118.0 Elo`)** | `4H +129.4`, `Oct12 +112.3`, `C16 +112.3` Elo |
 | **`OTHE v5` Gen-2 Soup vs Gen-1 (480 ván mù `D8+EX16`)** | **`261W-27D-192L` (`57.2%`, `+50.4 Elo` cộng thêm)** | Thắng **3/3 bàn**: `4H +63.7`, `Oct12 +45.9`, `C16 +41.5` Elo |
-| **MPC v5 A/B ngang giờ (`80ms`, 360 ván)** | **`101W-19D-60L` (`61.4%`, `+80.6 Elo`)** ở $z^*=\{2.40,2.40,2.40\}$ | `4H +88.7`, `Oct12 +94.9`, `C16 +58.5` Elo |
-| **Cổng sách `500ms/nước` vs NO-BOOK (16 ván/bàn)** | **`4-Hole`: `9W-0D-7L` (`+43.7 Elo`)**, **`Oct12`: `9W-2D-5L` (`+88.7 Elo`)** | `Cross-16` D11/D14 thua NO-BOOK (`D16.73`) → loại đúng kỷ luật |
-| **Chứng minh tổng lực H2H #1 (`500ms`, NO-BOOK, 30 ván vs `main`)** | **`16W-1D-13L` (`55.0%`, `+34.9 Elo`, `avg=+2.97`, `ex_flip=0/16`)** | `4H +70.4 Elo`, `C16 +34.9 Elo (+1.38 ply)` |
-| **Chứng minh tổng lực H2H #2 (`500ms`, thực chiến có sách, 30 ván vs `main`)** | **`16W-5D-9L` (`61.7%`, `+82.6 Elo`, `avg=+2.43`, `ex_flip=0/16`)** | Thắng **3/3 bàn**: `4H 7W-1D-2L (+190.8 Elo)`, `Oct12 5W-1D-4L`, `C16 4W-3D-3L (+1.62 ply)` |
+| **Bỏ `stable_discs` thừa ở lá trung cuộc `v5` (60 ván, `250ms`)** | **`32W-1D-27L` (`54.2%`, `+29.0 Elo`, `avg=+0.43`, `ex_flip=0/32`)** | Thắng/hòa 3/3 bàn + tăng `+3–5%` MNPS trung cuộc |
+| **MPC v5 A/B ngang giờ (`80ms`, 150 ván/mức $z$)** | **`4H +164.1`**, **`Oct12 +70.4`**, **`C16 +56.1 Elo`** ở $z^*=\{2.40,2.10,2.10\}$ | Tự chọn theo từng bàn (`+1.89..+3.38 ply`) |
+| **Cổng sách `500ms/nước` vs NO-BOOK (16 ván/bàn)** | **`4H`: `+43.7 Elo`**, **`Oct12`: `+88.7 Elo`**, **`C16` (`D14/D17+EX22`): `10W-2D-4L` (`+137.0 Elo`)** | **3/3 bàn** vượt cổng `500ms` với `ex_flip = 0` |
+| **Grand Final H2H #1 (`500ms`, NO-BOOK, 30 ván vs `main`)** | **`16W-4D-10L` (`60.0%`, `+70.4 Elo`, `avg=+3.17`, `ex_flip=0/16`)** | Thắng **3/3 bàn**, sâu hơn `+1.08..+2.20 ply` (`60.7 / 121.8 / 125.6 MNPS`) |
+| **Grand Final H2H #2 (`500ms`, đủ `3/3` sách, 30 ván vs `main`)** | **`17W-4D-9L` (`63.3%`, `+94.9 Elo`, `avg=+3.93`, `ex_flip=0/17`)** | `4H 7W-1D-2L (+190.8 Elo)`, `Oct12 5W-5L (+0.26 ply)`, `C16 5W-3D-2L (+107.5 Elo, +2.19 ply)` |
 
 ---
 
@@ -121,8 +124,8 @@ make bench-deep
 
 # 2. Chạy CLI giải thế cờ hoặc tự đấu (tự nạp models/eval_20xu_v5.bin + models/mpc_v5.cfg)
 ./bin/othello_cli perft cross16 6
-./bin/othello_cli solve 4hole 1000 models/eval_20xu_v5.bin models/4hole_v5.bin,models/oct12_v5.bin
-./bin/othello_cli selfplay oct12 500 models/eval_20xu_v5.bin models/4hole_v5.bin,models/oct12_v5.bin
+./bin/othello_cli solve 4hole 1000 models/eval_20xu_v5.bin models/4hole_v5.bin,models/oct12_v5.bin,models/cross_v5.bin
+./bin/othello_cli selfplay cross16 500 models/eval_20xu_v5.bin models/4hole_v5.bin,models/oct12_v5.bin,models/cross_v5.bin
 
 # 3. Chạy vòng lặp tiến hóa liên tục CPU <-> GPU + tự hiệu chuẩn MPC + đào/gate sách 3 bàn
 python3 pipeline/run_pipeline.py --generations 1 --games 24000 --gen-depth 7 --exact-at 16 --books

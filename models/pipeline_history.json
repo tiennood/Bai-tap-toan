@@ -64,5 +64,27 @@
     },
     "shipped": false,
     "path": null
+  },
+  {
+    "timestamp": "2026-12-26 03:02:47",
+    "stage": "book_cross16_d14_d17_ex22",
+    "gate_vs_nobook": {
+      "parsed": true,
+      "games": 16,
+      "sec": 526.6,
+      "W": 10,
+      "D": 2,
+      "L": 4,
+      "pct": 68.8,
+      "elo": 137.0,
+      "ci": 196.2,
+      "avg_disc": 0.88,
+      "ex_flip_A": 0,
+      "ex_tot_A": 10,
+      "ex_flip_B": 0,
+      "ex_tot_B": 4
+    },
+    "shipped": true,
+    "path": "models/cross_v5.bin"
   }
 ]

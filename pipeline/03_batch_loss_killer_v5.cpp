@@ -456,6 +456,91 @@ static void finetune_board_v5(TrainedBoardEval& tb, const TrainedBoardEval& anch
         for (size_t j = 0; j < stride; ++j)
             tb.w[static_cast<size_t>(ph) * stride + j] = static_cast<int16_t>(std::clamp(static_cast<int>(std::round(wf[static_cast<size_t>(ph) * stride + j] * 16.0f)), -30000, 30000));
     }
+    tb.build_pext_luts();
+}
+
+#pragma pack(push, 1)
+struct LkShardHdrV1 {
+    char magic[4]; uint32_t version, board_idx, max_empties;
+    uint64_t blocked; uint32_t n_pats, n_phases, phase_stride, n_samples;
+};
+struct LkShardPatV1 { uint8_t len, n_syms, sq[8][10]; };
+struct LkShardRecV1 { uint64_t me, opp; float target; int16_t emp, weight_q; };
+#pragma pack(pop)
+
+static bool load_v5b_into_tb(const char* path, TrainedBoardEval& tb) {
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    char magic[4]{}; uint8_t nph = 0, me = 0, np = 0; uint64_t blk = 0;
+    if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "OTB5", 4) != 0 ||
+        std::fread(&nph, 1, 1, f) != 1 || std::fread(&blk, 8, 1, f) != 1 ||
+        std::fread(&me, 1, 1, f) != 1 || std::fread(&np, 1, 1, f) != 1) { std::fclose(f); return false; }
+    for (int p = 0; p < np; ++p) {
+        uint8_t plen = 0, ns = 0;
+        if (std::fread(&plen, 1, 1, f) != 1 || std::fread(&ns, 1, 1, f) != 1) { std::fclose(f); return false; }
+        uint8_t tmp[10];
+        for (int si = 0; si < ns; ++si) if (std::fread(tmp, 1, plen, f) != plen) { std::fclose(f); return false; }
+    }
+    for (int ph = 0; ph < nph; ++ph) {
+        if (std::fread(tb.scalars[ph], 2, 7, f) != 7 ||
+            std::fread(tb.w.data() + static_cast<size_t>(ph) * tb.phase_stride, 2, tb.phase_stride, f) != tb.phase_stride) {
+            std::fclose(f); return false;
+        }
+    }
+    std::fclose(f);
+    tb.build_pext_luts();
+    return true;
+}
+
+static bool try_gpu_finetune_board_v5(TrainedBoardEval& tb, const PatternEvalBank& champ, int bi,
+                                      const std::vector<Sample>& samples, const Topology& topo,
+                                      int epochs, float lr0, float l2_anchor) {
+    const std::string sh_path = "data/tmp_lk_b" + std::to_string(bi) + ".shard";
+    const std::string ch_path = "data/tmp_lk_champ.bin";
+    const std::string ob_path = "data/tmp_lk_b" + std::to_string(bi) + ".v5b";
+    save_eval_v5(champ, ch_path.c_str());
+
+    FILE* f = std::fopen(sh_path.c_str(), "wb");
+    if (!f) return false;
+    LkShardHdrV1 h{};
+    std::memcpy(h.magic, "SHRD", 4);
+    h.version = 1; h.board_idx = static_cast<uint32_t>(bi);
+    h.max_empties = static_cast<uint32_t>(tb.max_empties);
+    h.blocked = tb.blocked; h.n_pats = static_cast<uint32_t>(tb.n_pats);
+    h.n_phases = static_cast<uint32_t>(tb.n_phases); h.phase_stride = tb.phase_stride;
+    h.n_samples = static_cast<uint32_t>(samples.size());
+    std::fwrite(&h, sizeof(h), 1, f);
+    for (int p = 0; p < tb.n_pats; ++p) {
+        LkShardPatV1 pd{}; pd.len = tb.pat_len[p]; pd.n_syms = tb.n_syms[p];
+        std::memcpy(pd.sq, tb.sq[p], sizeof(pd.sq));
+        std::fwrite(&pd, sizeof(pd), 1, f);
+    }
+    std::vector<LkShardRecV1> recs(samples.size());
+    for (size_t i = 0; i < samples.size(); ++i) {
+        recs[i].me = samples[i].me;
+        recs[i].opp = samples[i].opp;
+        recs[i].target = samples[i].target_discs;
+        recs[i].emp = static_cast<int16_t>(popcnt64(~(samples[i].me | samples[i].opp | topo.blocked)));
+        recs[i].weight_q = static_cast<int16_t>(std::clamp<int>(static_cast<int>(std::round(samples[i].weight * 256.0f)), 1, 16384));
+    }
+    if (!recs.empty()) std::fwrite(recs.data(), sizeof(LkShardRecV1), recs.size(), f);
+    std::fclose(f);
+
+    char cmd[512];
+#ifdef _WIN32
+    const char* gpu_bin = "bin\\02_gpu_trainer_v5.exe";
+#else
+    const char* gpu_bin = "./bin/02_gpu_trainer_v5";
+#endif
+    std::snprintf(cmd, sizeof(cmd),
+                  "%s --shard %s --init-model %s --out-board %s --epochs %d --batch 4096 --lr %.4f --l2-anchor %.4f --tv 0.0020 --shrink 0",
+                  gpu_bin, sh_path.c_str(), ch_path.c_str(), ob_path.c_str(), epochs, lr0, l2_anchor);
+    int rc = std::system(cmd);
+    bool ok = (rc == 0 && load_v5b_into_tb(ob_path.c_str(), tb));
+    std::remove(sh_path.c_str());
+    std::remove(ob_path.c_str());
+    std::remove(ch_path.c_str());
+    return ok;
 }
 
 struct GateRes { int W, D, L; double avg; };
@@ -634,8 +719,9 @@ int main(int argc, char** argv) {
             cum_hard[bi].insert(cum_hard[bi].end(), round_hard.begin(), round_hard.end());
             if (cum_hard[bi].size() > 60000) cum_hard[bi].erase(cum_hard[bi].begin(), cum_hard[bi].end() - 60000);
 
-            std::vector<Sample> train_set = base_anchors[bi];
-            train_set.insert(train_set.end(), cum_hard[bi].begin(), cum_hard[bi].end());
+            // Put cum_hard first and clean base_anchors at tail so GPU's 5% holdout validates clean anchor preservation while training on 100% of blunders!
+            std::vector<Sample> train_set = cum_hard[bi];
+            train_set.insert(train_set.end(), base_anchors[bi].begin(), base_anchors[bi].end());
 
             std::printf("  [%s R%d] harvested %d losses/draws in %d games | contrastive=%d | hard=%zu + anchors=%zu\n",
                         bs[bi].name, rd, harv_losses.load(), harv_games.load(), blunder_pairs.load(),
@@ -655,7 +741,9 @@ int main(int argc, char** argv) {
             for (int ci = 0; ci < 2; ++ci) {
                 PatternEvalBank cand;
                 copy_bank(cand, champ);
-                finetune_board_v5(cand.boards[bi], champ.boards[bi], train_set, topo, cfgs[ci].ep, cfgs[ci].lr, cfgs[ci].l2);
+                if (!try_gpu_finetune_board_v5(cand.boards[bi], champ, bi, train_set, topo, cfgs[ci].ep, cfgs[ci].lr, cfgs[ci].l2)) {
+                    finetune_board_v5(cand.boards[bi], champ.boards[bi], train_set, topo, cfgs[ci].ep, cfgs[ci].lr, cfgs[ci].l2);
+                }
 
                 auto g_d6  = run_gate(bs[bi].blk, val_d6[bi],  &cand, 8, 16, &ev_heur, 6, 12);
                 auto g_h2h = run_gate(bs[bi].blk, val_h2h[bi], &cand, 8, 16, &champ,   8, 16);

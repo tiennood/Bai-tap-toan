@@ -166,7 +166,7 @@ int main(int argc, char** argv) {
         uint64_t blk = parse_board_mask(argc >= 3 ? argv[2] : "cross16");
         int time_ms = (argc >= 4) ? std::atoi(argv[3]) : (cmd == "solve" ? 1000 : 150);
         const char* eval_path = (argc >= 5) ? argv[4] : default_eval_path();
-        std::string book_spec = (argc >= 6) ? argv[5] : "models/cross.bin";
+        std::string book_spec = (argc >= 6) ? argv[5] : "models/4hole_v5.bin,models/oct12_v5.bin,models/cross_v5.bin";
         int nb = load_pattern_eval_file(eval_path);
         std::vector<OpeningBook> books;
         size_t total_bk_entries = 0;
