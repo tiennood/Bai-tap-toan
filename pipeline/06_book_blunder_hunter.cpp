@@ -90,10 +90,10 @@ static int solve_move(Worker& w, uint64_t me, uint64_t opp, int d_mid, int ex_at
         uint8_t q = ml[i]; uint64_t fl = compute_flips_bb(me, opp, q);
         int32_t sc;
         if (i == 0 || best <= (ex ? -64 : -INF + 100)) {
-            sc = -w.negamax(opp ^ fl, me | (1ULL << q) | fl, (int8_t)(max_d - 1), ex ? -64 : -INF, ex ? 64 : INF, ex, g_topo, ab, false);
+            sc = -w.negamax(opp ^ fl, me | (1ULL << q) | fl, (int8_t)(max_d - 1), ex ? -64 : -INF, ex ? 64 : INF, ex, g_topo, ab, !ex);
         } else {
-            int32_t pr = -w.negamax(opp ^ fl, me | (1ULL << q) | fl, (int8_t)(max_d - 1), -best - 1, -best, ex, g_topo, ab, false);
-            if (pr > best) sc = -w.negamax(opp ^ fl, me | (1ULL << q) | fl, (int8_t)(max_d - 1), ex ? -64 : -INF, -best, ex, g_topo, ab, false);
+            int32_t pr = -w.negamax(opp ^ fl, me | (1ULL << q) | fl, (int8_t)(max_d - 1), -best - 1, -best, ex, g_topo, ab, !ex);
+            if (pr > best) sc = -w.negamax(opp ^ fl, me | (1ULL << q) | fl, (int8_t)(max_d - 1), ex ? -64 : -INF, -best, ex, g_topo, ab, !ex);
             else sc = best - 1;
         }
         if (w.aborted) break;
@@ -211,7 +211,7 @@ int main(int argc, char** argv) {
     load_pattern_eval_file(eval_path);
     g_topo = Topology::build(g_blk);
     if (!g_book.load(in_book)) { printf("Cannot load %s\n", in_book); return 1; }
-    g_tt = std::make_unique<SharedTT>(1ULL << 26); // 1 GB lock-free SharedTT
+    g_tt = std::make_unique<SharedTT>(1ULL << 24); // 1 GB 4-way lock-free SharedTT (16.7M buckets x 64B)
 
     auto t0 = Clock::now();
     printf("\n================ BOOK-BLUNDER HUNTER mask=%016llx (%zu entries) ================\n",
@@ -228,7 +228,7 @@ int main(int argc, char** argv) {
     {
         std::vector<std::thread> pool;
         for (int tid = 0; tid < NT; ++tid) {
-            pool.emplace_back([&, tid]() {
+            pool.emplace_back([&]() {
                 Worker w(g_tt.get());
                 std::unordered_map<CKey, HotStat, CHash> lmap;
                 while (true) {
@@ -368,7 +368,7 @@ int main(int argc, char** argv) {
                     if (i >= ml.size()) break;
                     uint8_t q = ml[i]; uint64_t fl = compute_flips_bb(hs.cm, hs.co, q);
                     int32_t sc = -w.negamax(hs.co ^ fl, hs.cm | (1ULL << q) | fl, (int8_t)(d - 1),
-                                            ex ? -64 : -INF, ex ? 64 : INF, ex, g_topo, ab, false);
+                                            ex ? -64 : -INF, ex ? 64 : INF, ex, g_topo, ab, !ex);
                     float fsc = w.aborted ? -999.0f : (ex ? (float)sc : raw_to_disc(sc));
                     evals[i] = {fsc, q};
                 }
@@ -434,7 +434,7 @@ int main(int argc, char** argv) {
                 if (tbb(g_blk, s) != g_blk) continue;
                 uint64_t tm = tbb(sp.hs.cm, s), to = tbb(sp.hs.co, s);
                 uint8_t tq = (uint8_t)tsq(best_sq, s);
-                uint64_t k = hash_pos(tm, to, false);
+                uint64_t k = hash_book(tm, to);
                 merged[k] = {k, tq, sc};
             }
         }

@@ -1,0 +1,68 @@
+[
+  {
+    "timestamp": "2026-12-26 01:16:52",
+    "stage": "book_4hole",
+    "gate_vs_nobook": {
+      "parsed": true,
+      "games": 16,
+      "sec": 241.7,
+      "W": 9,
+      "D": 0,
+      "L": 7,
+      "pct": 56.2,
+      "elo": 43.7,
+      "ci": 189.2,
+      "avg_disc": 0.44,
+      "ex_flip_A": 0,
+      "ex_tot_A": 9,
+      "ex_flip_B": 0,
+      "ex_tot_B": 7
+    },
+    "shipped": true,
+    "path": "models/4hole_v5.bin"
+  },
+  {
+    "timestamp": "2026-12-26 01:28:36",
+    "stage": "book_oct12",
+    "gate_vs_nobook": {
+      "parsed": true,
+      "games": 16,
+      "sec": 575.1,
+      "W": 9,
+      "D": 2,
+      "L": 5,
+      "pct": 62.5,
+      "elo": 88.7,
+      "ci": 181.6,
+      "avg_disc": 1.0,
+      "ex_flip_A": 0,
+      "ex_tot_A": 9,
+      "ex_flip_B": 0,
+      "ex_tot_B": 5
+    },
+    "shipped": true,
+    "path": "models/oct12_v5.bin"
+  },
+  {
+    "timestamp": "2026-12-26 01:39:51",
+    "stage": "book_cross16",
+    "gate_vs_nobook": {
+      "parsed": true,
+      "games": 16,
+      "sec": 592.4,
+      "W": 3,
+      "D": 7,
+      "L": 6,
+      "pct": 40.6,
+      "elo": -65.9,
+      "ci": 135.3,
+      "avg_disc": -0.5,
+      "ex_flip_A": 0,
+      "ex_tot_A": 3,
+      "ex_flip_B": 0,
+      "ex_tot_B": 6
+    },
+    "shipped": false,
+    "path": null
+  }
+]

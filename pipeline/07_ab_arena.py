@@ -222,7 +222,7 @@ def main():
                             continue
                         a_turn = (side == a_side)
                         eng = wA if a_turn else wB
-                        use_bk = 1 if (args.use_book and bkey.strip() == "cross16") else 0
+                        use_bk = 1 if args.use_book else 0
                         sq, dep, is_ex, is_wdl, sc, nodes, ms, is_bk = eng.go(b, w, blk, side, args.time_ms, 1, use_bk)
                         if sq < 0 or sq >= 64 or not ((leg >> sq) & 1):
                             raise RuntimeError(f"ILLEGAL MOVE sq={sq} by {'A' if a_turn else 'B'}!")

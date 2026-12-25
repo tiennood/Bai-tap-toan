@@ -1,13 +1,20 @@
 // Standalone CLI for the Generalized Bitboard Reversi / Othello Algorithm Engine
 // Build: g++ -O3 -march=native -std=c++17 -pthread engine/othello_cli.cpp -o bin/othello_cli
 // Usage:
-//   ./bin/othello_cli bench [models/eval_20xu_v4_hybrid.bin]
-//   ./bin/othello_cli solve <std|4hole|oct12|cross16> [time_ms=1000] [models/eval_20xu_v4_hybrid.bin] [models/cross.bin]
-//   ./bin/othello_cli selfplay <std|4hole|oct12|cross16> [time_ms=150] [models/eval_20xu_v4_hybrid.bin] [models/cross.bin]
+//   ./bin/othello_cli bench [models/eval_20xu_v5.bin]
+//   ./bin/othello_cli bench-deep [models/eval_20xu_v5.bin]
+//   ./bin/othello_cli solve <std|4hole|oct12|cross16> [time_ms=1000] [models/eval_20xu_v5.bin] [book1.bin,book2.bin]
+//   ./bin/othello_cli selfplay <std|4hole|oct12|cross16> [time_ms=150] [models/eval_20xu_v5.bin] [book1.bin,book2.bin]
 //   ./bin/othello_cli perft <std|4hole|oct12|cross16> <depth>
 
 #include "othello_engine.hpp"
 #include <iostream>
+#include <sstream>
+
+static const char* default_eval_path() {
+    if (FILE* f = std::fopen("models/eval_20xu_v5.bin", "rb")) { std::fclose(f); return "models/eval_20xu_v5.bin"; }
+    return "models/eval_20xu_v4_hybrid.bin";
+}
 
 static uint64_t parse_board_mask(const std::string& name) {
     if (name == "std" || name == "8x8") return 0ULL;
@@ -103,7 +110,7 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "bench" || cmd == "bench-deep") {
-        const char* eval_path = (argc >= 3) ? argv[2] : "models/eval_20xu_v4_hybrid.bin";
+        const char* eval_path = (argc >= 3) ? argv[2] : default_eval_path();
         int nb = load_pattern_eval_file(eval_path);
         std::printf("Loaded %s -> boards=%d | active_threads=%d | tt_buckets=%zu (%zu MB)\n",
                     eval_path, nb, cpu_topo().effective_search_threads(),
@@ -158,12 +165,25 @@ int main(int argc, char** argv) {
     if (cmd == "solve" || cmd == "selfplay") {
         uint64_t blk = parse_board_mask(argc >= 3 ? argv[2] : "cross16");
         int time_ms = (argc >= 4) ? std::atoi(argv[3]) : (cmd == "solve" ? 1000 : 150);
-        const char* eval_path = (argc >= 5) ? argv[4] : "models/eval_20xu_v4_hybrid.bin";
-        const char* book_path = (argc >= 6) ? argv[5] : "models/cross.bin";
+        const char* eval_path = (argc >= 5) ? argv[4] : default_eval_path();
+        std::string book_spec = (argc >= 6) ? argv[5] : "models/cross.bin";
         int nb = load_pattern_eval_file(eval_path);
-        OpeningBook bk;
-        bool has_bk = bk.load(book_path);
-        std::printf("Eval boards=%d | Book=%s (%zu entries)\n", nb, has_bk ? book_path : "none", bk.keys.size());
+        std::vector<OpeningBook> books;
+        size_t total_bk_entries = 0;
+        if (book_spec != "none" && !book_spec.empty()) {
+            std::stringstream ss(book_spec);
+            std::string tok;
+            while (std::getline(ss, tok, ',')) {
+                if (tok.empty() || tok == "none") continue;
+                OpeningBook bk;
+                if (bk.load(tok.c_str())) {
+                    total_bk_entries += bk.keys.size();
+                    books.push_back(std::move(bk));
+                }
+            }
+        }
+        std::printf("Eval=%s (boards=%d) | Books=%zu (%zu entries)\n",
+                    eval_path, nb, books.size(), total_bk_entries);
 
         Board b = init_board(blk);
         ParallelSolver solver;
@@ -195,12 +215,15 @@ int main(int argc, char** argv) {
             const char* tag = "BK";
             float sc = 0.0f;
             int dep = 0;
-            if (has_bk) {
-                int32_t bsc = 0;
-                uint8_t bsq = bk.probe(me, opp, b.blocked, bsc);
-                if (bsq < 64 && ((leg >> bsq) & 1)) {
-                    chosen = bsq;
-                    sc = static_cast<float>(bsc);
+            for (const auto& bk : books) {
+                if (bk.loaded && bk.blocked == b.blocked) {
+                    int32_t bsc = 0;
+                    uint8_t bsq = bk.probe(me, opp, b.blocked, bsc);
+                    if (bsq < 64 && ((leg >> bsq) & 1)) {
+                        chosen = bsq;
+                        sc = static_cast<float>(bsc);
+                        break;
+                    }
                 }
             }
             if (chosen >= 64) {

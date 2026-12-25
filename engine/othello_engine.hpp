@@ -4,14 +4,14 @@
 // =============================================================================
 // Standalone, zero-dependency algorithm header (no Android/JNI/Vision/UI).
 // Supports:
-//   - 64-bit SIMD Bitboards (AVX2 on x86_64, NEON on ARM64, portable scalar)
+//   - 64-bit SIMD Bitboards (AVX2 legal moves, 4-Axis Carry-Propagate/LZCNT flips, NEON/scalar)
 //   - Arbitrary blocked-cell topologies (8x8, 4-Hole, Octagon-12, Cross-16, custom)
-//   - 2-Way Set-Associative Lock-Free Transposition Table (64-128 MB)
-//   - OTHE v3/v4 N-Tuple Pattern Evaluator (10-sq/8-sq x 12 phases) + Exact Stability
-//   - Calibrated Per-Board Multi-ProbCut (MPC) + Horizon-Trap Tiebreak
-//   - True Lazy SMP (Midgame PVS+Aspiration+Salvage, Exact WDL & Margin Endgame)
-//   - Thermal-Adaptive Multi-Thread Pondering + Big+Prime CPU Affinity
-//   - OTHB v1 Binary Opening Book
+//   - 4-Way 64B Cache-Line Lock-Free Transposition Table (256 MB default on PC) + 128-bit wyhash
+//   - OTHE v3/v4/v5 N-Tuple Evaluator (12 pats x 16 smooth phases, BMI2 PEXT + interleaved w_pairs)
+//   - Full-Segment + Wall/Corner Exact Stability (Kogge-Stone 4-axis) + 2-Way Exact Cutoffs
+//   - Runtime-Configurable Per-Board Multi-ProbCut (models/mpc_v5.cfg) + Pure Minimax Default
+//   - Persistent Worker Pool Lazy SMP (Midgame PVS+Aspiration+Salvage, Exact WDL & Margin Endgame)
+//   - Thermal-Adaptive Multi-Thread Pondering + OTHB v1 Binary Opening Book
 // =============================================================================
 #include <algorithm>
 #include <array>
@@ -947,6 +947,176 @@ static inline uint64_t stable_discs(uint64_t discs, uint64_t blocked) {
     return stable;
 }
 
+// Full-Segment + Wall/Corner Exact Stability Proof:
+// A disc is permanently unflippable along an axis iff EITHER an adjacent cell on that axis
+// is already wall/blocked/same-color-stable OR its entire unblocked contiguous line segment
+// along that axis contains ZERO empty squares (proven via branchless Kogge-Stone flood-fill).
+static inline uint64_t stable_discs_exact(uint64_t discs, uint64_t occ, uint64_t blocked) {
+    if (!discs) return 0ULL;
+    const uint64_t p = ~blocked;
+    const uint64_t e = ~(occ | blocked);
+
+    // EW full segments: squares NOT reachable from any empty square along E/W inside playable `p`
+    uint64_t r1 = e, m1 = p & NOT_A;
+    r1 |= (r1 << 1) & m1; m1 &= (m1 << 1);
+    r1 |= (r1 << 2) & m1; m1 &= (m1 << 2);
+    r1 |= (r1 << 4) & m1;
+    uint64_t r2 = e, m2 = p & NOT_H;
+    r2 |= (r2 >> 1) & m2; m2 &= (m2 >> 1);
+    r2 |= (r2 >> 2) & m2; m2 &= (m2 >> 2);
+    r2 |= (r2 >> 4) & m2;
+    const uint64_t full_ew = ~(r1 | r2);
+
+    // NS full segments
+    r1 = e; m1 = p;
+    r1 |= (r1 << 8) & m1; m1 &= (m1 << 8);
+    r1 |= (r1 << 16) & m1; m1 &= (m1 << 16);
+    r1 |= (r1 << 32) & m1;
+    r2 = e; m2 = p;
+    r2 |= (r2 >> 8) & m2; m2 &= (m2 >> 8);
+    r2 |= (r2 >> 16) & m2; m2 &= (m2 >> 16);
+    r2 |= (r2 >> 32) & m2;
+    const uint64_t full_sn = ~(r1 | r2);
+
+    // NW-SE full segments (<<9 enters from sq-9 -> target not col A; >>9 enters from sq+9 -> target not col H)
+    r1 = e; m1 = p & NOT_A;
+    r1 |= (r1 << 9) & m1; m1 &= (m1 << 9);
+    r1 |= (r1 << 18) & m1; m1 &= (m1 << 18);
+    r1 |= (r1 << 36) & m1;
+    r2 = e; m2 = p & NOT_H;
+    r2 |= (r2 >> 9) & m2; m2 &= (m2 >> 9);
+    r2 |= (r2 >> 18) & m2; m2 &= (m2 >> 18);
+    r2 |= (r2 >> 36) & m2;
+    const uint64_t full_senw = ~(r1 | r2);
+
+    // NE-SW full segments (<<7 enters from sq-7 -> target not col H; >>7 enters from sq+7 -> target not col A)
+    r1 = e; m1 = p & NOT_H;
+    r1 |= (r1 << 7) & m1; m1 &= (m1 << 7);
+    r1 |= (r1 << 14) & m1; m1 &= (m1 << 14);
+    r1 |= (r1 << 28) & m1;
+    r2 = e; m2 = p & NOT_A;
+    r2 |= (r2 >> 7) & m2; m2 &= (m2 >> 7);
+    r2 |= (r2 >> 14) & m2; m2 &= (m2 >> 14);
+    r2 |= (r2 >> 28) & m2;
+    const uint64_t full_swne = ~(r1 | r2);
+
+    uint64_t stable = 0;
+    for (int i = 0; i < 16; ++i) {
+        uint64_t wall = stable | blocked;
+        uint64_t ew = full_ew | ((wall & NOT_A) >> 1) | ~NOT_H | ((wall & NOT_H) << 1) | ~NOT_A;
+        uint64_t sn = full_sn | (wall >> 8) | 0xFF00000000000000ULL | (wall << 8) | 0x00000000000000FFULL;
+        uint64_t senw = full_senw | ((wall & NOT_A) >> 9) | ~NOT_H | 0xFF00000000000000ULL |
+                        ((wall & NOT_H) << 9) | ~NOT_A | 0x00000000000000FFULL;
+        uint64_t swne = full_swne | ((wall & NOT_H) >> 7) | ~NOT_A | 0xFF00000000000000ULL |
+                        ((wall & NOT_A) << 7) | ~NOT_H | 0x00000000000000FFULL;
+        uint64_t next = discs & ew & sn & senw & swne;
+        if (next == stable) break;
+        stable = next;
+    }
+    return stable;
+}
+
+// Calibrated Per-Board x Stage Multi-ProbCut (MPC) Default Tables (b=0 by antisymmetry)
+// [board: 0=4-Hole, 1=Octagon-12, 2=Cross-16][stage: 0..3][pair: 0:(4->1),1:(5->1),2:(6->2),3:(7->3),4:(8->4),5:(9->3 & d->d-6)]
+static constexpr int16_t MPC_A_X256[3][4][6] = {
+    { {225, 216, 239, 242, 237, 238}, {247, 249, 258, 261, 265, 271}, {256, 259, 262, 263, 267, 270}, {270, 273, 265, 267, 268, 276} },
+    { {235, 236, 265, 265, 265, 254}, {236, 240, 253, 257, 255, 257}, {259, 262, 266, 268, 264, 269}, {256, 256, 258, 257, 256, 260} },
+    { {238, 246, 271, 264, 257, 257}, {247, 251, 263, 264, 264, 272}, {265, 269, 267, 269, 268, 275}, {264, 266, 264, 266, 265, 272} }
+};
+static constexpr int16_t MPC_SIGMA[3][4][6] = {
+    { {41, 40, 32, 25, 23, 27}, {56, 57, 33, 32, 31, 43}, {86, 87, 44, 47, 43, 63}, {122, 127, 64, 69, 71, 94} },
+    { {46, 45, 32, 29, 27, 32}, {59, 59, 33, 33, 30, 41}, {68, 68, 35, 34, 32, 44}, {73, 73, 34, 37, 32, 46} },
+    { {37, 38, 22, 20, 19, 23}, {48, 49, 25, 24, 24, 32}, {59, 62, 32, 33, 29, 40}, {65, 68, 33, 36, 32, 47} }
+};
+static constexpr int32_t MPC_Z_X100[3] = {240, 210, 240};
+
+// Calibrated OTHE v5 Gen-2 Soup Champion defaults (auto-overridden by models/mpc_v5.cfg when present)
+static constexpr int16_t MPC_A_V5_X256[3][4][6] = {
+    { {216, 215, 242, 242, 249, 244}, {219, 219, 256, 258, 258, 258}, {251, 255, 264, 265, 267, 274}, {271, 275, 267, 268, 268, 275} },
+    { {250, 253, 256, 264, 259, 266}, {255, 257, 259, 261, 260, 262}, {259, 263, 264, 266, 264, 267}, {259, 260, 259, 260, 259, 263} },
+    { {231, 235, 257, 255, 264, 255}, {262, 264, 261, 261, 261, 263}, {263, 267, 263, 265, 266, 270}, {256, 257, 255, 256, 260, 262} }
+};
+static constexpr int16_t MPC_SIGMA_V5[3][4][6] = {
+    { {43, 42, 28, 25, 23, 29}, {61, 61, 32, 30, 30, 41}, {92, 94, 46, 46, 42, 63}, {112, 116, 58, 61, 58, 84} },
+    { {40, 42, 28, 25, 23, 29}, {46, 46, 22, 24, 23, 30}, {57, 59, 26, 28, 28, 37}, {63, 63, 31, 30, 28, 40} },
+    { {20, 21, 18, 18, 16, 20}, {39, 40, 21, 21, 22, 27}, {45, 48, 28, 26, 24, 32}, {51, 53, 25, 26, 26, 36} }
+};
+static constexpr int32_t MPC_Z_V5_X100[3] = {240, 240, 240};
+
+struct MpcProfile {
+    int16_t a[3][4][6]{};
+    int16_t sigma[3][4][6]{};
+    int32_t z[3] = {240, 240, 240};
+    bool valid = false;
+
+    static MpcProfile defaults(bool v5) {
+        MpcProfile p;
+        for (int b = 0; b < 3; ++b) {
+            p.z[b] = v5 ? MPC_Z_V5_X100[b] : MPC_Z_X100[b];
+            for (int s = 0; s < 4; ++s)
+                for (int k = 0; k < 6; ++k) {
+                    p.a[b][s][k] = v5 ? MPC_A_V5_X256[b][s][k] : MPC_A_X256[b][s][k];
+                    p.sigma[b][s][k] = v5 ? MPC_SIGMA_V5[b][s][k] : MPC_SIGMA[b][s][k];
+                }
+        }
+        p.valid = true;
+        return p;
+    }
+
+    bool load_file(const char* path) {
+        FILE* f = std::fopen(path, "r");
+        if (!f) return false;
+        MpcProfile tmp = defaults(true);
+        char line[256];
+        int got_a = 0, got_s = 0;
+        while (std::fgets(line, sizeof(line), f)) {
+            if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
+            if (line[0] == 'Z' && (line[1] == ' ' || line[1] == '\t')) {
+                int z0, z1, z2;
+                if (std::sscanf(line + 1, "%d %d %d", &z0, &z1, &z2) == 3) {
+                    tmp.z[0] = std::clamp(z0, 100, 400);
+                    tmp.z[1] = std::clamp(z1, 100, 400);
+                    tmp.z[2] = std::clamp(z2, 100, 400);
+                }
+            } else if ((line[0] == 'A' || line[0] == 'S') && (line[1] == ' ' || line[1] == '\t')) {
+                int b, st, v[6];
+                if (std::sscanf(line + 1, "%d %d %d %d %d %d %d %d",
+                                &b, &st, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) == 8 &&
+                    b >= 0 && b < 3 && st >= 0 && st < 4) {
+                    for (int k = 0; k < 6; ++k) {
+                        if (line[0] == 'A') tmp.a[b][st][k] = static_cast<int16_t>(std::clamp(v[k], 128, 384));
+                        else tmp.sigma[b][st][k] = static_cast<int16_t>(std::clamp(v[k], 5, 400));
+                    }
+                    if (line[0] == 'A') ++got_a; else ++got_s;
+                }
+            }
+        }
+        std::fclose(f);
+        if (got_a < 12 || got_s < 12) return false;
+        *this = tmp;
+        valid = true;
+        return true;
+    }
+
+    bool save_file(const char* path) const {
+        FILE* f = std::fopen(path, "w");
+        if (!f) return false;
+        std::fprintf(f, "# Runtime Multi-ProbCut Profile (auto-generated by 05_calibrate_mpc_v4 & 05_ab_mpc_v4)\n");
+        std::fprintf(f, "MPC_V5\n");
+        std::fprintf(f, "Z %d %d %d\n", z[0], z[1], z[2]);
+        for (int b = 0; b < 3; ++b)
+            for (int s = 0; s < 4; ++s)
+                std::fprintf(f, "A %d %d %d %d %d %d %d %d\n", b, s,
+                             a[b][s][0], a[b][s][1], a[b][s][2], a[b][s][3], a[b][s][4], a[b][s][5]);
+        for (int b = 0; b < 3; ++b)
+            for (int s = 0; s < 4; ++s)
+                std::fprintf(f, "S %d %d %d %d %d %d %d %d\n", b, s,
+                             sigma[b][s][0], sigma[b][s][1], sigma[b][s][2], sigma[b][s][3], sigma[b][s][4], sigma[b][s][5]);
+        std::fclose(f);
+        return true;
+    }
+};
+
 // Trained Board-Specific N-Tuple Pattern Evaluator (4-Hole, Octagon-12, Cross-16)
 // Supports OTHE v3 (8x 8-sq), OTHE v4 (8x 8/10-sq x 12ph), and OTHE v5 (up to 16 patterns x 32ph + smooth phase lerp).
 // Accelerated on x86_64 BMI2 via _pext_u64 + L1d-resident 5+5 bit LUT (100% bit-exact vs scalar gather!).
@@ -960,6 +1130,7 @@ struct TrainedBoardEval {
     int max_empties = 56;
     int n_phases = 6;
     int n_pats = 8;
+    uint8_t model_version = 4;
     bool smooth_phases = false;
     uint8_t pat_len[MAX_PATS]{};
     uint8_t n_syms[MAX_PATS]{};
@@ -971,8 +1142,23 @@ struct TrainedBoardEval {
     uint8_t pext_ok[MAX_PATS][8]{};
     uint32_t phase_stride = 0;
     int16_t scalars[MAX_PHASES][7]{}; // mob, pot, front, parity, cmob, pass, bias (in 1/16 disc units)
+    int16_t mpc_a[4][6]{};            // runtime-configurable per-board MPC slope (x256)
+    int16_t mpc_sigma[4][6]{};        // runtime-configurable per-board MPC sigma
+    int32_t mpc_z = 240;              // runtime-configurable per-board MPC z (x100)
     std::vector<int16_t> w;           // [n_phases * phase_stride]
+    std::vector<uint32_t> w_pairs;    // [(n_phases - 1) * phase_stride] packed {lo16=w[ph], hi16=w[ph+1]} for 1-cache-line lerp!
     bool loaded = false;
+
+    void apply_mpc_profile(const MpcProfile& mp) {
+        int bi = (blocked == MASK_4HOLE) ? 0 : (blocked == MASK_OCT12 ? 1 : (blocked == MASK_CROSS16 ? 2 : -1));
+        if (bi < 0) return;
+        mpc_z = mp.z[bi];
+        for (int s = 0; s < 4; ++s)
+            for (int k = 0; k < 6; ++k) {
+                mpc_a[s][k] = mp.a[bi][s][k];
+                mpc_sigma[s][k] = mp.sigma[bi][s][k];
+            }
+    }
 
     void build_pext_luts() {
         static constexpr uint16_t P3[10] = {1, 3, 9, 27, 81, 243, 729, 2187, 6561, 19683};
@@ -1011,6 +1197,19 @@ struct TrainedBoardEval {
                     }
                     pext_lo[p][si][x] = vlo;
                     pext_hi[p][si][x] = vhi;
+                }
+            }
+        }
+        w_pairs.clear();
+        if (smooth_phases && n_phases > 1 && w.size() == static_cast<size_t>(n_phases) * phase_stride) {
+            w_pairs.resize(static_cast<size_t>(n_phases - 1) * phase_stride);
+            for (int ph = 0; ph < n_phases - 1; ++ph) {
+                const int16_t* w0 = w.data() + static_cast<size_t>(ph) * phase_stride;
+                const int16_t* w1 = w.data() + static_cast<size_t>(ph + 1) * phase_stride;
+                uint32_t* dst = w_pairs.data() + static_cast<size_t>(ph) * phase_stride;
+                for (uint32_t j = 0; j < phase_stride; ++j) {
+                    dst[j] = static_cast<uint32_t>(static_cast<uint16_t>(w0[j])) |
+                             (static_cast<uint32_t>(static_cast<uint16_t>(w1[j])) << 16);
                 }
             }
         }
@@ -1093,6 +1292,66 @@ struct TrainedBoardEval {
 #endif
     }
 
+    inline void eval_phase_pair_fast(uint64_t me, uint64_t opp, int ph0, int ph1,
+                                     int32_t d_mob, int32_t d_pot, int32_t d_front,
+                                     int32_t parity_sgn, int32_t d_cmob, int32_t pass_sgn,
+                                     int32_t& acc0, int32_t& acc1) const {
+        const int16_t* sc0 = scalars[ph0];
+        const int16_t* sc1 = scalars[ph1];
+        acc0 = d_mob * sc0[0] + d_pot * sc0[1] + d_front * sc0[2] +
+               parity_sgn * sc0[3] + d_cmob * sc0[4] + pass_sgn * sc0[5] + sc0[6];
+        acc1 = d_mob * sc1[0] + d_pot * sc1[1] + d_front * sc1[2] +
+               parity_sgn * sc1[3] + d_cmob * sc1[4] + pass_sgn * sc1[5] + sc1[6];
+        const bool use_packed = (!w_pairs.empty() && ph1 == ph0 + 1);
+        const uint32_t* wp_ph = use_packed ? (w_pairs.data() + static_cast<size_t>(ph0) * phase_stride) : nullptr;
+        const int16_t* pw_ph0 = use_packed ? nullptr : (w.data() + static_cast<size_t>(ph0) * phase_stride);
+        const int16_t* pw_ph1 = use_packed ? nullptr : (w.data() + static_cast<size_t>(ph1) * phase_stride);
+        for (int p = 0; p < n_pats; ++p) {
+            const uint32_t* wp = use_packed ? (wp_ph + pat_off[p]) : nullptr;
+            const int16_t* pw0 = use_packed ? nullptr : (pw_ph0 + pat_off[p]);
+            const int16_t* pw1 = use_packed ? nullptr : (pw_ph1 + pat_off[p]);
+            int ns = n_syms[p];
+            int len = pat_len[p];
+            for (int si = 0; si < ns; ++si) {
+                int idx;
+#if defined(__BMI2__)
+                if (pext_ok[p][si]) {
+                    uint64_t pm = pat_mask[p][si];
+                    uint32_t mb = static_cast<uint32_t>(_pext_u64(me, pm));
+                    uint32_t ob = static_cast<uint32_t>(_pext_u64(opp, pm));
+                    const uint16_t* lo = pext_lo[p][si];
+                    const uint16_t* hi = pext_hi[p][si];
+                    idx = static_cast<int>(lo[mb & 31u] + hi[mb >> 5])
+                        + (static_cast<int>(lo[ob & 31u] + hi[ob >> 5]) << 1);
+                } else
+#endif
+                {
+                    const uint8_t* s = sq[p][si];
+                    idx = static_cast<int>(((me >> s[0]) & 1ULL) + (((opp >> s[0]) & 1ULL) << 1))
+                        + static_cast<int>(((me >> s[1]) & 1ULL) + (((opp >> s[1]) & 1ULL) << 1)) * 3
+                        + static_cast<int>(((me >> s[2]) & 1ULL) + (((opp >> s[2]) & 1ULL) << 1)) * 9
+                        + static_cast<int>(((me >> s[3]) & 1ULL) + (((opp >> s[3]) & 1ULL) << 1)) * 27
+                        + static_cast<int>(((me >> s[4]) & 1ULL) + (((opp >> s[4]) & 1ULL) << 1)) * 81
+                        + static_cast<int>(((me >> s[5]) & 1ULL) + (((opp >> s[5]) & 1ULL) << 1)) * 243
+                        + static_cast<int>(((me >> s[6]) & 1ULL) + (((opp >> s[6]) & 1ULL) << 1)) * 729
+                        + static_cast<int>(((me >> s[7]) & 1ULL) + (((opp >> s[7]) & 1ULL) << 1)) * 2187;
+                    if (len == 10) {
+                        idx += static_cast<int>(((me >> s[8]) & 1ULL) + (((opp >> s[8]) & 1ULL) << 1)) * 6561
+                             + static_cast<int>(((me >> s[9]) & 1ULL) + (((opp >> s[9]) & 1ULL) << 1)) * 19683;
+                    }
+                }
+                if (use_packed) {
+                    uint32_t pv = wp[idx];
+                    acc0 += static_cast<int16_t>(pv & 0xFFFFu);
+                    acc1 += static_cast<int16_t>(pv >> 16);
+                } else {
+                    acc0 += pw0[idx];
+                    acc1 += pw1[idx];
+                }
+            }
+        }
+    }
+
     inline int32_t eval_discs_x16_scalar(uint64_t me, uint64_t opp, uint64_t my_moves, uint64_t op_moves,
                                          const Topology& topo, uint64_t empty, int32_t empties) const {
         int32_t mm = popcnt64(my_moves), om = popcnt64(op_moves);
@@ -1106,9 +1365,22 @@ struct TrainedBoardEval {
         int32_t parity_sgn = (empties & 1) ? 1 : -1;
         int32_t pass_sgn = (om == 0) ? 1 : (mm == 0 ? -1 : 0);
 
-        int ph = (empties * n_phases) / (max_empties + 1);
-        ph = std::clamp(n_phases - 1 - ph, 0, n_phases - 1);
-        int32_t acc = eval_phase_scalar(me, opp, ph, d_mob, d_pot, d_front, parity_sgn, d_cmob, pass_sgn);
+        if (!smooth_phases || n_phases <= 1) {
+            int ph = (empties * n_phases) / (max_empties + 1);
+            ph = std::clamp(n_phases - 1 - ph, 0, n_phases - 1);
+            int32_t acc = eval_phase_scalar(me, opp, ph, d_mob, d_pot, d_front, parity_sgn, d_cmob, pass_sgn);
+            return std::clamp<int32_t>((acc * 14) >> 4, -45000, 45000);
+        }
+        int32_t played = std::clamp(max_empties - empties, 0, max_empties);
+        int32_t pos_x256 = (played * (n_phases - 1) * 256) / std::max(1, max_empties);
+        int ph0 = std::clamp(pos_x256 >> 8, 0, n_phases - 1);
+        int frac = pos_x256 & 255;
+        int32_t acc0 = eval_phase_scalar(me, opp, ph0, d_mob, d_pot, d_front, parity_sgn, d_cmob, pass_sgn);
+        if (frac == 0 || ph0 + 1 >= n_phases) {
+            return std::clamp<int32_t>((acc0 * 14) >> 4, -45000, 45000);
+        }
+        int32_t acc1 = eval_phase_scalar(me, opp, ph0 + 1, d_mob, d_pot, d_front, parity_sgn, d_cmob, pass_sgn);
+        int32_t acc = acc0 + (((acc1 - acc0) * frac) >> 8);
         return std::clamp<int32_t>((acc * 14) >> 4, -45000, 45000);
     }
 
@@ -1132,16 +1404,17 @@ struct TrainedBoardEval {
             return std::clamp<int32_t>((acc * 14) >> 4, -45000, 45000);
         }
 
-        // OTHE v5 smooth phase linear interpolation (fixed-point 8-bit fraction)
+        // OTHE v5 single-pass PEXT smooth phase linear interpolation (fixed-point 8-bit fraction)
         int32_t played = std::clamp(max_empties - empties, 0, max_empties);
         int32_t pos_x256 = (played * (n_phases - 1) * 256) / std::max(1, max_empties);
         int ph0 = std::clamp(pos_x256 >> 8, 0, n_phases - 1);
         int frac = pos_x256 & 255;
-        int32_t acc0 = eval_phase_fast(me, opp, ph0, d_mob, d_pot, d_front, parity_sgn, d_cmob, pass_sgn);
         if (frac == 0 || ph0 + 1 >= n_phases) {
+            int32_t acc0 = eval_phase_fast(me, opp, ph0, d_mob, d_pot, d_front, parity_sgn, d_cmob, pass_sgn);
             return std::clamp<int32_t>((acc0 * 14) >> 4, -45000, 45000);
         }
-        int32_t acc1 = eval_phase_fast(me, opp, ph0 + 1, d_mob, d_pot, d_front, parity_sgn, d_cmob, pass_sgn);
+        int32_t acc0 = 0, acc1 = 0;
+        eval_phase_pair_fast(me, opp, ph0, ph0 + 1, d_mob, d_pot, d_front, parity_sgn, d_cmob, pass_sgn, acc0, acc1);
         int32_t acc = acc0 + (((acc1 - acc0) * frac) >> 8);
         return std::clamp<int32_t>((acc * 14) >> 4, -45000, 45000);
     }
@@ -1187,6 +1460,7 @@ struct PatternEvalBank {
             tb.max_empties = me;
             tb.n_phases = nph;
             tb.n_pats = np;
+            tb.model_version = ver;
             tb.smooth_phases = (ver == 5);
             uint32_t stride = 0;
             for (int p = 0; p < np; ++p) {
@@ -1211,12 +1485,39 @@ struct PatternEvalBank {
                 if (fread(tb.w.data() + off, 2, stride, f) != stride) { fclose(f); return -1; }
             }
             tb.build_pext_luts();
+            tb.apply_mpc_profile(MpcProfile::defaults(ver >= 5));
             tb.loaded = true;
             ++loaded_cnt;
         }
         fclose(f);
+        if (loaded_cnt > 0 && ver >= 5) {
+            std::string pstr(path);
+            MpcProfile mp;
+            bool ok_mpc = mp.load_file((pstr + ".mpc").c_str());
+            if (!ok_mpc) {
+                size_t slash = pstr.find_last_of("/\\");
+                std::string sidecar = (slash != std::string::npos)
+                                          ? (pstr.substr(0, slash + 1) + "mpc_v5.cfg")
+                                          : std::string("mpc_v5.cfg");
+                ok_mpc = mp.load_file(sidecar.c_str());
+            }
+            if (ok_mpc) apply_mpc_profile(mp);
+        }
         ready.store(loaded_cnt > 0, std::memory_order_release);
         return loaded_cnt;
+    }
+
+    void apply_mpc_profile(const MpcProfile& mp) {
+        for (int i = 0; i < 3; ++i) {
+            if (boards[i].loaded) boards[i].apply_mpc_profile(mp);
+        }
+    }
+
+    bool load_mpc_cfg(const char* cfg_path) {
+        MpcProfile mp;
+        if (!mp.load_file(cfg_path)) return false;
+        apply_mpc_profile(mp);
+        return true;
     }
 };
 
@@ -1232,6 +1533,10 @@ static int g_fast_exact_cap = 0;
 
 static int load_pattern_eval_file(const char* path) {
     return g_pat_bank.load(path);
+}
+
+static bool load_mpc_profile(const char* cfg_path) {
+    return g_pat_bank.load_mpc_cfg(cfg_path);
 }
 
 static inline const TrainedBoardEval* resolve_pat_eval(uint64_t blk) {
@@ -1408,22 +1713,6 @@ struct MoveEval {
     bool is_wdl = false;
     bool is_bound = false;
 };
-
-// Calibrated Per-Board x Stage Multi-ProbCut (MPC) Tables fitted directly on eval_20xu_v4_hybrid.bin (b=0 by antisymmetry)
-// [board: 0=4-Hole, 1=Octagon-12, 2=Cross-16][stage: 0..3][pair: 0:(4->1),1:(5->1),2:(6->2),3:(7->3),4:(8->4),5:(9->3 & d->d-6)]
-static constexpr int16_t MPC_A_X256[3][4][6] = {
-    { {225, 216, 239, 242, 237, 238}, {247, 249, 258, 261, 265, 271}, {256, 259, 262, 263, 267, 270}, {270, 273, 265, 267, 268, 276} },
-    { {235, 236, 265, 265, 265, 254}, {236, 240, 253, 257, 255, 257}, {259, 262, 266, 268, 264, 269}, {256, 256, 258, 257, 256, 260} },
-    { {238, 246, 271, 264, 257, 257}, {247, 251, 263, 264, 264, 272}, {265, 269, 267, 269, 268, 275}, {264, 266, 264, 266, 265, 272} }
-};
-static constexpr int16_t MPC_SIGMA[3][4][6] = {
-    { {41, 40, 32, 25, 23, 27}, {56, 57, 33, 32, 31, 43}, {86, 87, 44, 47, 43, 63}, {122, 127, 64, 69, 71, 94} },
-    { {46, 45, 32, 29, 27, 32}, {59, 59, 33, 33, 30, 41}, {68, 68, 35, 34, 32, 44}, {73, 73, 34, 37, 32, 46} },
-    { {37, 38, 22, 20, 19, 23}, {48, 49, 25, 24, 24, 32}, {59, 62, 32, 33, 29, 40}, {65, 68, 33, 36, 32, 47} }
-};
-// A/B proven per-board confidence thresholds on hybrid-calibrated MPC_SIGMA
-// (Oct12 ablation 160g: z=2.10 beats z=1.80 by +17.4 Elo and MPC=OFF by +88.7 Elo!)
-static constexpr int32_t MPC_Z_X100[3] = {240, 210, 240};
 
 struct ScopedMpcZ {
     int prev;
@@ -1726,17 +2015,18 @@ struct Worker {
             }
         }
 
-        // 2-Way Exact Stability Cutoff (both Upper Bound from opp stability & Lower Bound from my stability!)
+        // 2-Way Full-Segment + Wall/Corner Exact Stability Cutoff (both UB from opp & LB from me!)
         if (exact && depth >= 9) {
             int32_t total_sq = 64 - popcnt64(topo.blocked);
-            if (alpha > -28 && (opp & topo.corners)) {
-                int32_t op_stab = popcnt64(stable_discs(opp, topo.blocked));
+            uint64_t occ = me | opp;
+            if (alpha > -28 && ((opp & topo.corners) || depth <= 18)) {
+                int32_t op_stab = popcnt64(stable_discs_exact(opp, occ, topo.blocked));
                 int32_t ub = total_sq - 2 * op_stab;
                 if (ub <= alpha) return ub;
                 if (ub < beta) beta = ub;
             }
-            if (beta < 28 && (me & topo.corners)) {
-                int32_t my_stab = popcnt64(stable_discs(me, topo.blocked));
+            if (beta < 28 && ((me & topo.corners) || depth <= 18)) {
+                int32_t my_stab = popcnt64(stable_discs_exact(me, occ, topo.blocked));
                 int32_t lb = 2 * my_stab - total_sq;
                 if (lb >= beta) return lb;
                 if (lb > alpha) alpha = lb;
@@ -1779,9 +2069,10 @@ struct Worker {
                     pidx = 5;
                     d_s = depth - 6;
                 }
-                int32_t a_x256 = MPC_A_X256[bi][stg][pidx];
-                int32_t z_eff = (tl_mpc_z_override > 0) ? tl_mpc_z_override : MPC_Z_X100[bi];
-                int32_t margin = (static_cast<int32_t>(MPC_SIGMA[bi][stg][pidx]) * z_eff) / 100;
+                int32_t a_x256 = pe->mpc_a[stg][pidx];
+                int32_t sig_val = pe->mpc_sigma[stg][pidx];
+                int32_t z_eff = (tl_mpc_z_override > 0) ? tl_mpc_z_override : pe->mpc_z;
+                int32_t margin = (sig_val * z_eff) / 100;
                 int32_t hi = div_ceil_i32((beta + margin) * 256, a_x256);
                 if (hi < 35000) {
                     int32_t v = negamax_impl(me, opp, static_cast<int8_t>(d_s), hi - 1, hi, false, topo, pe,

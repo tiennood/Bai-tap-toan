@@ -1,117 +1,96 @@
-# Quy trình 7 Giai đoạn Kiến tạo Thuật toán Tìm kiếm Trò chơi Hoàn hảo
+# Quy trình Kiến tạo & Tiến hóa Liên tục CPU ↔ GPU cho Thuật toán Cờ Lật (`v5`)
 
-Tài liệu này mô tả đầy đủ quy trình kỹ thuật và toán học để xây dựng một thuật toán cờ lật tổng quát (Generalized Reversi/Othello trên bàn cờ có ô bị chặn bất kỳ) từ nền tảng thao tác bit đến giới hạn vật lý của phần cứng đa nhân hiện đại.
+Tài liệu này mô tả đầy đủ kiến trúc 3 tầng, cơ sở toán học và quy trình kiểm chứng nghiêm ngặt để xây dựng bộ giải Generalized Othello/Reversi từ thao tác bit 64-bit đến giới hạn phần cứng x86_64 đa nhân kết hợp GPU OpenCL.
 
 ---
 
 ## Nguyên tắc cốt lõi (4 Định luật Bất biến)
 
-1. **Tách biệt hoàn toàn miền dữ liệu huấn luyện và miền kiểm chứng (Zero-Overfit Gate):** Mọi bản nâng cấp chỉ được chấp nhận khi thắng trên bộ khai cuộc mù (unseen openings) theo cặp đổi màu Đen/Trắng cân bằng.
-2. **Bảo toàn tính chính xác tuyệt đối ở tàn cuộc (`ex_flip == 0`):** Không bao giờ dùng cắt tỉa xấp xỉ (như Multi-ProbCut) ở nhánh tàn cuộc chính xác hoặc nhánh chính PV; không bao giờ ghi điểm xấp xỉ vào slot exact của bảng băm chuyển vị (Transposition Table).
-3. **Đo ngang thời gian (Equal-Time A/B), không chỉ đo cùng độ sâu:** Một hàm đánh giá nặng hơn có thể chính xác hơn ở cùng độ sâu nhưng yếu hơn ở cùng thời gian thực nếu làm tụt NPS. Mọi quyết định trọng số, độ lớn bảng mẫu hay ngưỡng cắt tỉa đều phải qua trận đấu ngang thời gian.
-4. **Tối ưu đồng bộ Thuật toán + Kiến trúc Phần cứng:** Song song hóa phải xóa được điểm nghẽn đuôi (tail stall), bảo vệ cache L1/L2/L3 và né vùng bóp xung nhiệt (thermal throttling).
+1. **Tách biệt hoàn toàn miền huấn luyện và kiểm chứng (Zero-Overfit Gate):** Mọi mô hình và sách khai cuộc chỉ được thăng hạng khi thắng trên khai cuộc mù (unseen openings) theo cặp đổi màu Đen/Trắng cân bằng.
+2. **Bảo toàn tính chính xác tuyệt đối ở tàn cuộc (`ex_flip == 0`):** Tuyệt đối không dùng Multi-ProbCut (MPC) trong tàn cuộc exact hoặc nút PV; trong trung cuộc chỉ áp dụng ETC ở nút scout ($\beta = \alpha + 1$) để không nhiễm bẩn PV.
+3. **Đo ngang thời gian (Equal-Time A/B):** Mọi quyết định kiến trúc (mẫu 10-ô, số luồng, bảng băm, ngưỡng $z^*$, sách khai cuộc) phải chứng minh thắng lợi trên tiến trình độc lập ngang ngân sách thời gian (`500ms/nước`).
+4. **Hợp nhất tri thức thay vì bỏ phí (Zero-Waste Linear Model Soup):** Không vứt bỏ thế hệ mới khi đứng một mình sát ngưỡng; khai thác tính tuyến tính của N-Tuple để pha trọng số $w_{\text{soup}} = (1-\alpha)w_{\text{champ}} + \alpha w_{\text{cand}}$ có cổng kiểm định kép GPU + CPU.
 
 ---
 
-## Giai đoạn 1: Biểu diễn Trạng thái Bitboard 64-bit & Chứng minh Bất biến
+## Kiến trúc 3 tầng chuyên biệt theo phần cứng & ngôn ngữ
+
+| Tầng | Ngôn ngữ & Phần cứng | Mã nguồn | Nhiệm vụ chuyên biệt |
+|---|---|---|---|
+| **Tầng 1 — Core Search & CPU Producer** | `C++17` (AVX2 + BMI2, 16 luồng CPU) | `engine/othello_engine.hpp`, `pipeline/02_train_v5.cpp`, `03_batch_loss_killer_v5.cpp`, `05_*`, `06_*`, `07_*` | Tìm kiếm Alpha-Beta/PVS/Lazy SMP, giải tàn cuộc chính xác `EX20–27`, tự đấu sâu `D7+EX16`, săn lỗi `D9+EX16`, đào & vá sách DAG, đấu trường ngang giờ |
+| **Tầng 2 — GPU Compute & Optimizer** | `OpenCL C99` (`.cl`) + Host nạp động `OpenCL.dll` (`0` SDK) | `pipeline/kernels/ntuple_train_v5.cl`, `pipeline/02_gpu_trainer_v5.cpp` | Tự đấu song song `D3_GPU` không rảnh (`--until-stop`, `476–822` ván/s), huấn luyện **Joint 16-Phase Decoupled AdamW + Temporal Smoothness** (~16s cho `4–5M` mẫu), Warm-Start (`--init-model`), quét **Linear Model Soup (`--soup-merge`)** trên 1,024 ván/mức $\alpha$ |
+| **Tầng 3 — Continuous Orchestrator** | `Python 3` (stdlib thuần) | `pipeline/run_pipeline.py` | Biên dịch tăng dần → Cổng toán học → Chạy song song CPU Producer + GPU Worker → Loss-Killer → Soup Merge → Tự hiệu chuẩn `models/mpc_v5.cfg` → A/B Gate → Đào & Gate sách 3 bàn → Ghi `models/pipeline_history.json` |
+
+---
+
+## Giai đoạn 1: Bitboard 64-bit, Full-Segment Exact Stability & Bất biến Lõi
 
 **Mã nguồn:** `engine/othello_engine.hpp`, `pipeline/01_test_simd_exact.cpp`, `pipeline/01_dfpn_solver.cpp`
 
-- Mỗi thế cờ được nén gọn vào đúng **3 thanh ghi 64-bit**: `(me, opp, blocked)`.
-- Toàn bộ sinh nước đi hợp lệ (`legal_moves_bb`) và tính quân bị lật (`compute_flips_bb`) dùng thuật toán **Kogge-Stone song song 8 hướng**:
-  - Trên x86_64: vector hóa 4 làn song song bằng **AVX2** (`_mm256_sllv_epi64` / `_mm256_srlv_epi64`).
-  - Trên ARM64: vector hóa 2 làn bằng **ARM NEON** (`vshlq_u64` / `vtstq_u64`).
-- Tính lân cận 8 hướng (`dilate_8`) nén từ 8 lệnh dịch có nhánh xuống còn **5 phép toán bit không nhánh**:
-  $$h = x \lor ((x \land \text{NOT\_H}) \ll 1) \lor ((x \land \text{NOT\_A}) \gg 1), \quad \text{dilate}_8(x) = h \lor (h \ll 8) \lor (h \gg 8)$$
-- **Cổng kiểm chứng:** `01_test_simd_exact.cpp` đối chiếu `100.000` trạng thái ngẫu nhiên giữa AVX2/NEON và bản tham chiếu scalar từng bit (yêu cầu `0` sai khác).
-- Với các bàn hẹp (như `Cross-16` chỉ 44 ô trống), `01_dfpn_solver.cpp` cài đặt **df-pn (Depth-First Proof-Number Search)** chuẩn bị nền tảng chứng minh thắng/hòa tuyệt đối.
+- **Biểu diễn & SIMD:** `(me, opp, blocked)` 64-bit; `legal_moves_bb` và `compute_flips_bb` dùng Kogge-Stone 8 hướng không nhánh (AVX2 4 làn x86_64 / NEON 2 làn ARM64) đạt **`170+ MNPS`** trong tàn cuộc.
+- **Full-Segment + Wall/Corner Exact Stability (`stable_discs_exact`):**
+  - Ngoài lan truyền từ góc/tường, dùng Kogge-Stone 4 trục không nhánh chứng minh mọi quân nằm trên đoạn thẳng không bị chặn đã **kín ô trống** (`empty == 0` dọc trục) đều bất khả lật theo trục đó.
+  - Siết chặt cả cận trên (`ub = total - 2*op_stab`) lẫn cận dưới (`lb = 2*my_stab - total`) ở `exact && depth >= 9`, giúp `C16_ex20` tăng tốc **`3.0×`** (`408ms → 136ms`, **`4.4–6.4×`** nhanh hơn `main`).
+- **Cổng kiểm chứng (`01_test_simd_exact`):** `0/1,000,000` SIMD, `0/100,000` Full-Segment Stability vs oracle vét cạn 1D, `0/1,000,000` BMI2 PEXT.
 
 ---
 
-## Giai đoạn 2: Thiết kế Hàm Đánh giá N-Tuple (`OTHE v4`) & Tự đấu Quy mô lớn
+## Giai đoạn 2: Hàm Đánh giá `OTHE v5` (12 Mẫu × 16 Pha Nội suy Mượt) & Tự đấu Song song CPU ↔ GPU
 
-**Mã nguồn:** `pipeline/02_train_v4.cpp`
+**Mã nguồn:** `pipeline/02_train_v5.cpp`, `pipeline/02_gpu_trainer_v5.cpp`, `pipeline/kernels/ntuple_train_v5.cl`
 
-### 2.1 Kiến trúc N-Tuple theo cấu trúc bàn & phân pha
-Hàm đánh giá tuyến tính kết hợp **8 mẫu N-Tuple đối xứng $D_4$** với **7 đặc trưng toàn cục** (`mobility`, `potential_mobility`, `frontier`, `parity`, `corner_mobility`, `pass`, `bias`) trên **12 pha thời gian** theo số ô trống:
-- **Mô hình `OTHE v4`:** `3` mẫu 10-ô ($3^{10} = 59.049$ trạng thái) + `5` mẫu 8-ô ($3^8 = 6.561$ trạng thái) $\times$ `12` pha.
-- **Tập chỉ số cơ số 3 không rẽ nhánh (Branchless Gather):** Lợi dụng bất biến `me & opp == 0`, mỗi ô $s_k$ sinh đúng $0, 1, 2$ bằng công thức `((me >> s_k) & 1) + (((opp >> s_k) & 1) << 1)`, triệt tiêu hoàn toàn branch misprediction trên CPU siêu vô hướng.
+### 2.1 Kiến trúc `OTHE v5` & Tăng tốc phần cứng BMI2 PEXT
+- **12 mẫu đối xứng $D_4$ thiết kế riêng cho từng bàn** (`6` mẫu 10-ô + `6` mẫu 8-ô, đặc biệt có các mẫu 10-ô góc kép/ô hõm riêng cho `Octagon-12` và cánh `Cross-16`) $\times$ **16 pha nội suy tuyến tính mượt** (fixed-point 8-bit).
+- **Single-Pass Interleaved `w_pairs` + BMI2 `_pext_u64`:** Trích chỉ số cơ số 3 bằng `_pext_u64` + bảng tra `5+5 bit` nằm gọn trong L1d; đóng gói cặp pha kề `{w[ph], w[ph+1]}` thành 1 từ 32-bit để nội suy mượt chỉ tốn **1 lần truy cập cache line** thay vì 2.
 
-### 2.2 Huấn luyện tự đấu sạch & Phản đối xứng màu tuyệt đối
-- Sinh **24.000 ván tự đấu không nhiễu/bàn** (`~5,66 triệu` mẫu trạng thái), gán nhãn bằng **hiệu số quân thực cuối ván** (exact terminal disc differential) thay vì nhãn heuristic nhiễu.
-- Tối ưu hóa bằng SGD/Ridge chuẩn hóa $L_2$, sau mỗi epoch ép **tính phản đối xứng màu tuyệt đối 100%**:
-  $$w(\text{swap}(p)) = -w(p) \quad \forall p \in \{0, 1, 2\}^k$$
-  Đảm bảo đánh giá luôn chuẩn tổng bằng không: $E(\text{me}, \text{opp}) = -E(\text{opp}, \text{me})$.
+### 2.2 Huấn luyện Song song CPU ↔ GPU & Tối ưu Liên pha trên RTX 3050
+- **CPU Producer (`02_train_v5`):** Tự đấu sâu **`D7+EX16`** có PVS + TT ordering ở gốc, xuất shard nhị phân phẳng `SHRD v1` (`24 B/mẫu`).
+- **GPU Worker (`ntuple_train_v5.cl`):** Trong đúng thời gian CPU sinh dữ liệu, GPU RTX 3050 chạy liên tục tự đấu phủ rộng **`D3_GPU`** (`--until-stop`, `476–822` ván/giây, `0s` rảnh) phủ dày các trạng thái 10-ô hiếm (ablation giảm sạch `-0.108` disc `val_RMSE` trên tập holdout CPU `D7+EX16`).
+- **Joint 16-Phase Decoupled AdamW + Inter-Phase Temporal Smoothness:** Tối ưu **trực tiếp** công thức nội suy suy luận $\hat{y} = (1-f)E_{ph_0} + f E_{ph_0+1}$ đồng thời trên cả 16 pha với phạt độ trơn liên pha $\lambda_{\text{tv}}\|w_{ph+1}-w_{ph}\|^2$, ép **100.000% phản đối xứng màu** ($w(\text{swap}(p)) = -w(p)$) và co rút Empirical-Bayes trên GPU (`~16s` cho `4–5M` mẫu).
 
 ---
 
-## Giai đoạn 3: Vòng lặp Triệt tiêu Trận thua Song song (`Batch Loss-Killer`)
+## Giai đoạn 3: Loss-Killer v5, Warm-Start & Linear Model Soup (Không bỏ phí thế hệ)
 
-**Mã nguồn:** `pipeline/03_batch_loss_killer_v4.cpp`
+**Mã nguồn:** `pipeline/03_batch_loss_killer_v5.cpp`, `pipeline/02_gpu_trainer_v5.cpp`
 
-Sau khi có mô hình nền `eval_20xu_v4_base.bin`, thuật toán tự sửa điểm mù theo triết lý **Hard-Negative Mining có cổng chặn chống học vẹt**:
-1. Cho mô hình hiện tại đấu song song **16 luồng** trên đấu trường 4 tầng đối thủ (từ heuristic sâu đến phiên bản vô địch tiền nhiệm).
-2. Thu gom toàn bộ trạng thái nằm trên các **ván thua** và các nút sai lệch đánh giá lớn nhất.
-3. Gán lại nhãn chuẩn bằng tìm kiếm sâu + tàn cuộc chính xác rồi cập nhật trọng số với hệ số học nhỏ và trộn dữ liệu nền để tránh quên kiến thức cũ (catastrophic forgetting).
-4. **Cổng thăng hạng nghiêm ngặt (Strict Promotion Gate):** Chỉ lưu bản mới khi cải thiện tỷ lệ thắng trên **tập 160 ván mù hoàn toàn tách biệt** và thắng H2H trước nhà vô địch cũ.
+1. **Loss-Killer v5:** Đấu gauntlet `1,000` ván/bàn/vòng trước nhà vô địch & `D6-Heur`, phẫu thuật đối chiếu `D9+EX16` trên các nước sai lầm, bổ sung **EMA 50/50 Soup Fallback** chống vứt bỏ vòng huấn luyện trượt sát ngưỡng.
+2. **GPU Warm-Start (`--init-model`):** Kế thừa trực tiếp trọng số nhà vô địch (bảo toàn bộ đếm lượt thăm trạng thái hiếm) giúp hạ `val_RMSE` của `Octagon-12` xuống kỷ lục **`3.703`** chỉ trong **`5.05s`** trên RTX 3050.
+3. **GPU-Screened Linear Model Soup (`--soup-merge`):** Do `OTHE v5` tuyến tính tuyệt đối theo $w$, pha $w_{\text{soup}} = (1-\alpha)w_{\text{champ}} + \alpha w_{\text{cand}}$ tự động bảo toàn phản đối xứng và giảm phương sai với **0 chi phí suy luận**. GPU quét $\alpha \in \{0.20, 0.35, 0.55, 0.80, 1.00\}$ (`1,024` ván `D3_GPU`/mức) rồi kiểm định mù `160` ván CPU `D8+EX16` — đưa Gen-2 vượt Gen-1 trên **3/3 bàn (`261W-27D-192L`, `57.2%`, `+50.4 Elo`)** chồng lên **`+118.0 Elo`** của Gen-1 vs `v4_hybrid`.
 
 ---
 
-## Giai đoạn 4: Đóng gói Mô hình Lai Tối ưu theo từng Bàn (`Hybrid Model Packing`)
+## Giai đoạn 4: Runtime Multi-ProbCut (`models/mpc_v5.cfg`) & Tự chọn $z^*$ Không biên dịch lại
 
-**Mã nguồn:** `pipeline/04_pack_hybrid_v4.py`
+**Mã nguồn:** `pipeline/05_calibrate_mpc_v4.cpp`, `pipeline/05_ab_mpc_v4.cpp`, `models/mpc_v5.cfg`
 
-Không giả định một kích thước mẫu duy nhất luôn thắng trên mọi bàn cờ:
-- Trên `4-Hole` (56 ô) và `Cross-16` (44 ô): mẫu 10-ô `v4` tăng mạnh khả năng đọc thế góc/cánh.
-- Trên `Octagon-12` (48 ô): kiểm nghiệm thực nghiệm cho thấy mẫu 8-ô `v3` nén gọn hơn trong cache L2 và tổng quát hóa tốt hơn ở thế đối xứng 8 góc.
-- `04_pack_hybrid_v4.py` chứng minh ánh xạ pha `ph12 // 2 == ph6` khớp 100% và ghép thành tệp lai duy nhất **`models/eval_20xu_v4_hybrid.bin`** (`11,34 MB`).
-
----
-
-## Giai đoạn 5: Hồi quy Multi-ProbCut (MPC) & Kiểm định Tham số A/B
-
-**Mã nguồn:** `pipeline/05_calibrate_mpc_v4.cpp`, `pipeline/05_ab_mpc_v4.cpp`, `pipeline/05_ab_stab_game.cpp`
-
-### 5.1 Hiệu chỉnh thống kê Multi-ProbCut (MPC)
-Giữa điểm đánh giá ở độ sâu nông $v_{d'}$ và độ sâu sâu $v_d$ tồn tại quan hệ tuyến tính thống kê:
-$$v_d = a \cdot v_{d'} + \epsilon, \quad \epsilon \sim \mathcal{N}(0, \sigma^2)$$
-(hệ số tự do $b = 0$ do tính phản đối xứng tuyệt đối của `OTHE v4`).
-
-- `05_calibrate_mpc_v4.cpp` chạy trên 16 luồng để ước lượng hồi quy cặp $(a, \sigma)$ cho **3 bàn $\times$ 4 giai đoạn $\times$ 6 cặp độ sâu** $(4\to 1, 5\to 1, 6\to 2, 7\to 3, 8\to 4, d\to d-6)$.
-- Khi tìm kiếm tại nút cửa sổ rỗng ($\beta = \alpha + 1$, **tuyệt đối không áp dụng ở PV và tàn cuộc exact**), cắt tỉa nếu:
-  $$v_{d'} \ge \frac{\beta + z \cdot \sigma}{a} \implies \text{fail-high }(\beta), \qquad v_{d'} \le \frac{\alpha - z \cdot \sigma}{a} \implies \text{fail-low }(\alpha)$$
-- `05_ab_mpc_v4.cpp` đấu A/B ngang giờ (`80ms/nước`, 360 ván) tìm ra ngưỡng tin cậy tối ưu riêng cho từng bàn:
-  $$z^* = \{2.40\text{ (4-Hole)},\; 2.10\text{ (Octagon-12)},\; 2.40\text{ (Cross-16)}\}$$
-  Mang lại **`+34.9 Elo` (`+0.83 ply`)** trên 4-Hole, **`+161.2 Elo` (`+1.67 ply`)** trên Octagon-12 và **`+64.4 Elo` (`+0.97 ply`)** trên Cross-16.
-
-### 5.2 Tối ưu trọng số ổn định biên (`stab_w`)
-- `05_ab_stab_game.cpp` kiểm nghiệm hệ số thưởng quân ổn định (exact stable discs): giảm từ `22 → 6` loại bỏ sự cộng trùng với N-Tuple, tăng **`+76 Elo` trên Cross-16** và **`+47 Elo` trên Octagon-12**.
+- Mỗi `TrainedBoardEval` tự nạp bảng $(a, \sigma, z^*)$ từ `<model>.mpc` hoặc `models/mpc_v5.cfg` khi tải mô hình `OTHE v5`.
+- Giữa Gen-1 và Gen-2, `MPC_SIGMA` giảm tiếp 15–25% (`Oct12 s2 d=9→3: 45→37`, `C16 s0 d=4→1: 26→20`).
+- Kiểm định A/B ngang giờ (`80ms/nước`, 360 ván) xác nhận $z^* = \{2.40, 2.40, 2.40\}$ đạt **`101W-19D-60L` (`61.4%`, `+80.6 Elo`)** trước `MPC=OFF`.
 
 ---
 
-## Giai đoạn 6: Đào Sách Khai cuộc (Batch Minimax DOE) & Săn Lỗ hổng Đối xứng $D_4$
+## Giai đoạn 5: Đào Sách Khai cuộc 3 Bàn, Sửa khóa `hash_book` & Cổng `500ms/nước`
 
 **Mã nguồn:** `pipeline/06_fast_batch_doe.cpp`, `pipeline/06_book_blunder_hunter.cpp`
 
-1. **Batch Minimax DOE (`06_fast_batch_doe.cpp`):** Mở rộng đồ thị khai cuộc (DAG) có chủ đích theo sai lệch đánh giá, giải sâu từng nút lá và truyền ngược giá trị Minimax về gốc, đóng gói sang định dạng nhị phân tìm kiếm nhị phân $O(\log N)$ `OTHB v1`.
-2. **Săn lỗ hổng & Vá phẫu thuật (`06_book_blunder_hunter.cpp`):** Cho bộ giải sâu tự đối kháng trực diện với sách khai cuộc để tìm nhánh bị bẫy, tính lời giải chính xác cho nhánh lỗi rồi vá đồng bộ cả **8 phép biến đổi đối xứng $D_4$** (xoay/lật) vào `models/cross.bin` (`41.634` thế cờ).
-3. **Kỷ luật loại bỏ sách yếu:** Chỉ giữ lại sách khi chứng minh thắng bản không sách (NO-BOOK) ở độ sâu thực tế của thiết bị mục tiêu (do đó giữ `cross.bin` cho Cross-16, loại bỏ sách nông của 4-Hole & Octagon-12).
+- Vá lỗi nghiêm trọng của kho gốc (`01_dfpn_solver`, `06_fast_batch_doe`, `06_book_blunder_hunter` ghi nhầm khóa `hash_pos` thay vì `hash_book` làm tỷ lệ trúng sách = 0%).
+- Đào `D11/D14 + EX20` (bật MPC trung cuộc, 2GB TT) + vá phẫu thuật `D14 + EX20` qua playoff đa phòng thủ, rồi ép qua **cổng `500ms/nước` vs NO-BOOK (`--plies 2`, 16 ván/bàn)**:
+  - **`4-Hole` → `models/4hole_v5.bin` (`12,918` thế):** **`9W-0D-7L` (`56.2%`, `+43.7 Elo`, `avg=+0.44`)** — **ĐẠT**.
+  - **`Octagon-12` → `models/oct12_v5.bin` (`12,602` thế):** **`9W-2D-5L` (`62.5%`, `+88.7 Elo`, `avg=+1.00`)** — **ĐẠT**.
+  - **`Cross-16` (`D11/D14` nháp):** `3W-7D-6L` (`40.6%`) vì ở `500ms` lõi `v5` tự tìm sâu tới `D16.73` (`120 MNPS`) — **LOẠI** đúng kỷ luật cổng chặn.
 
 ---
 
-## Giai đoạn 7: Kiến trúc Song song Giới hạn Vật lý & Chứng minh Đa tầng
+## Giai đoạn 6: Lõi Tìm kiếm Song song PC/Server & Chứng minh Cuối cùng vs `main`
 
-**Mã nguồn:** `engine/othello_engine.hpp`, `pipeline/07_verify_engine.cpp`, `pipeline/07_proof_1k_v300.cpp`, `pipeline/07_ladder_v300.cpp`
+**Mã nguồn:** `engine/othello_engine.hpp`, `pipeline/07_verify_engine.cpp`, `pipeline/07_h2h_worker.cpp`, `pipeline/07_ab_arena.py`
 
-### 7.1 Triệt tiêu nghẽn phần cứng & song song hóa (v3.2)
-1. **True Lazy SMP thay cho Root-Split:** Root-Split bị nghẽn đuôi nghiêm trọng khi nước PV #0 chiếm 50–80% cây tìm kiếm (khiến các nhân còn lại nhàn rỗi tại `th.join()`). Lazy SMP cho toàn bộ nhân lớn cùng tìm kiếm chung gốc qua bảng băm lock-free với phân tán độ sâu (`md + 1/2`) và nhiễu nhẹ thứ tự nước đi không-TT; áp dụng cho **cả trung cuộc, WDL `[0,+1]/[-1,0]` và tàn cuộc Exact Margin**.
-2. **Bảng băm 2-Way Lock-Free `SharedTT` (`128 MB`):** Mỗi bucket gồm 2 slot nằm gọn trong nửa cache line (`32 B`): `slot[0]` ưu tiên độ sâu/exact (chống nút nông `d=2` đè mất nhánh sâu `d=16..20`), `slot[1]` thay thế luôn (always-replace). Dùng khóa XOR lock-free an toàn tuyệt đối giữa các luồng.
-3. **Aspiration Window & Partial-Iteration Salvage:** Cửa sổ kỳ vọng `±45` cắt ~25% nút PV khi điểm ổn định; nếu hết giờ giữa chừng ở độ sâu $d$ sau khi đã chứng minh được một nước mới mạnh hơn nước #0, hệ thống giữ lại nước mới thay vì vứt bỏ công sức.
-4. **Hàng đợi ưu tiên tàn cuộc + Leaf-Fast 1..4 ô trống:** Tách riêng bộ giải thanh ghi không dùng TT cho `1..4` ô trống cuối (`~85%` tổng số nút tàn cuộc), lọc trước `empty & dilate_8(opp)`, kết hợp cắt tỉa cận trên bằng quân ổn định đối thủ (Exact Stability Upper Bound) và sắp xếp FFO (Fastest-First Ordering).
-5. **Horizon-Trap Tiebreak có ràng buộc an toàn:** Trong dải hòa chặt ($\epsilon = 0$ ở tàn cuộc exact; $\epsilon \le 0.20..0.55$ quân ở trung cuộc), chọn nước tối đa hóa "vực sâu phản đòn" trước đối thủ nhìn nông $D1/D3$ (tắt TT khi mô phỏng đối thủ nông) mà **tuyệt đối không hy sinh giá trị Minimax**.
-6. **Ghim nhân lớn Big+Prime & Điều tiết nhiệt (`CpuTopology`):** Trên SoC không đồng nhất (như `1×X4 + 5×A720 + 2×A520`), tự đọc `cpuinfo_max_freq` để ghim luồng tìm kiếm vào cụm nhân lớn/chính, tách luồng ponder sang các nhân lớn nguội hơn để nhân Prime hạ nhiệt giữa các lượt.
-
-### 7.2 Bộ 3 Cổng Chứng minh Cuối cùng
-- **`07_verify_engine.cpp`:** Chứng minh `dilate_8` bit-exact, `Exact Lazy SMP` đạt **`0` sai lệch** trước bộ giải đơn luồng vét cạn, và lọc gốc không làm hỏng bảng mẫu.
-- **`07_proof_1k_v300.cpp`:** Chứng minh mù `1.140` ván qua 4 tầng (`Tier 1: 98.3%`, `Tier 2: 96.1%`, `Tier 3B Live H2H: +70.4 Elo`, `Tier 4 Live vs D6-Neural: 95.0%`, `ex_flip = 0`).
-- **`07_ladder_v300.cpp`:** Thang đo `1.050` ván từ người mới (`L1`) tới boss ngang cơ (`L6`).
+- **Các nâng cấp lõi tìm kiếm so với `main` (`6b70ea8`):**
+  1. **4-Way 64B Cache-Line Lock-Free `SharedTT` (`256 MB` mặc định trên PC)** + băm **128-bit 2-MUL `wyhash`** + TT prefetch.
+  2. **Persistent Worker Thread Pool** (triệt tiêu chi phí tạo/hủy luồng mỗi nước; sửa kẹt spin-loop ở Phase 2b; mở rộng tuyến tính tới 16 luồng).
+  3. **Sửa lỗi Partial-Iteration Salvage** (`apply_partial_salvage` không bao giờ để nước cũ bị bác bỏ quay lại vị trí #0) + **RAII `ScopedMpcZ`** + chặn MPC khi bàn `GENERIC`/không có mô hình.
+  4. **ETC chính xác trong tàn cuộc (`depth >= 9`) & chỉ ở nút scout (`beta == alpha + 1`) trong trung cuộc**, **Single-Move Fastpath**, **History Heuristic**, **FFO + `op_cmob` + PEXT ordering**, **unrolled `eval_end1..4`** với `ADJ_MASK` và ưu tiên 1-lỗ lẻ, **Pure Minimax** mặc định trung cuộc.
+- **Chứng minh cuối cùng ngang giờ (`500ms/nước`, tiến trình cô lập vs `main` đóng băng `6b70ea8`):**
+  - **H2H #1 (Thuần NO-BOOK, 30 ván `plies=6`):** **`16W-1D-13L` (`55.0%`, `+34.9 Elo`, `avg=+2.97`, `ex_flip=0/16`)**.
+  - **H2H #2 (Thực chiến có sách đã qua cổng, 30 ván `plies=2`):** **`16W-5D-9L` (`61.7%`, `+82.6 Elo`, `avg=+2.43`, `ex_flip=0/16`)** — thắng cả **3/3 bàn** (`4-Hole 7W-1D-2L +190.8 Elo`, `Octagon-12 5W-1D-4L +34.9 Elo`, `Cross-16 4W-3D-3L +34.9 Elo / +1.62 ply`).

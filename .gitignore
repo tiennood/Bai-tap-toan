@@ -1,5 +1,8 @@
 bin/
 build/
+data/
+*.shard
+*.v5b
 *.o
 *.obj
 *.exe

@@ -39,7 +39,8 @@ struct RegStat {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    const char* eval_path = (argc >= 2) ? argv[1] : "models/eval_20xu_v4_hybrid.bin";
+    const char* eval_path = (argc >= 2) ? argv[1] : "models/eval_20xu_v5.bin";
+    const char* out_cfg   = (argc >= 3) ? argv[2] : nullptr;
     PatternEvalBank ev_v4;
     if (ev_v4.load(eval_path) != 3) { printf("FAIL load %s\n", eval_path); return 1; }
 
@@ -149,5 +150,24 @@ int main(int argc, char** argv) {
         printf("  }%s\n", bi < 2 ? "," : "");
     }
     printf("};\n");
+    if (out_cfg && out_cfg[0]) {
+        MpcProfile mp = MpcProfile::defaults(ev_v4.boards[0].model_version >= 5);
+        MpcProfile prev;
+        if (prev.load_file(out_cfg)) {
+            for (int bi = 0; bi < 3; ++bi) mp.z[bi] = prev.z[bi];
+        }
+        for (int bi = 0; bi < 3; ++bi)
+            for (int stg = 0; stg < 4; ++stg)
+                for (int pi = 0; pi < 6; ++pi) {
+                    mp.a[bi][stg][pi] = static_cast<int16_t>(std::clamp<int>((int)std::round(out_a[bi][stg][pi] * 256.0), 128, 384));
+                    mp.sigma[bi][stg][pi] = static_cast<int16_t>(std::clamp<int>((int)std::round(out_s[bi][stg][pi]), 5, 400));
+                }
+        if (mp.save_file(out_cfg)) {
+            printf("SAVED runtime MPC profile -> %s (Z=%d,%d,%d)\n", out_cfg, mp.z[0], mp.z[1], mp.z[2]);
+        } else {
+            printf("ERROR saving MPC profile to %s\n", out_cfg);
+            return 2;
+        }
+    }
     return 0;
 }

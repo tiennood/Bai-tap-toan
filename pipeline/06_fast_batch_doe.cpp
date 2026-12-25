@@ -29,7 +29,7 @@
 #include <vector>
 
 static constexpr int NUM_THREADS = 16;
-static constexpr size_t BIG_TT_ENTRIES = (1ULL << 26); // 67M entries x 16B = 1.07 GB lock-free SharedTT
+static constexpr size_t BIG_TT_ENTRIES = (1ULL << 25); // 33.5M 4-way buckets x 64B = 2.0 GB lock-free SharedTT
 
 static inline int transform_sq(int sq, int sym) {
     int r = sq >> 3, c = sq & 7;
@@ -188,13 +188,13 @@ static EvalResult eval_pos_worker(Worker& w, uint64_t me, uint64_t opp,
             int32_t sc;
             if (i == 0 || cur_best <= -INF + 100 || d <= 4) {
                 sc = -w.negamax(opp ^ fl, me | (1ULL << sq) | fl,
-                                static_cast<int8_t>(d - 1), -INF, INF, false, g_topo, ab, false);
+                                static_cast<int8_t>(d - 1), -INF, INF, false, g_topo, ab, true);
             } else {
                 int32_t pr = -w.negamax(opp ^ fl, me | (1ULL << sq) | fl,
-                                        static_cast<int8_t>(d - 1), -cur_best - 1, -cur_best, false, g_topo, ab, false);
+                                        static_cast<int8_t>(d - 1), -cur_best - 1, -cur_best, false, g_topo, ab, true);
                 if (pr > cur_best) {
                     sc = -w.negamax(opp ^ fl, me | (1ULL << sq) | fl,
-                                    static_cast<int8_t>(d - 1), -INF, -cur_best, false, g_topo, ab, false);
+                                    static_cast<int8_t>(d - 1), -INF, -cur_best, false, g_topo, ab, true);
                 } else {
                     sc = cur_best - 1;
                 }
@@ -475,7 +475,7 @@ static int run_selfplay_patch_cycle(int root_id, int num_games, int play_depth, 
     std::vector<std::thread> pool;
     pool.reserve(NUM_THREADS);
     for (int tid = 0; tid < NUM_THREADS; ++tid) {
-        pool.emplace_back([&, tid]() {
+        pool.emplace_back([&]() {
             Worker w(g_big_tt.get());
             std::unordered_map<int, std::pair<int, double>> local_holes;
             while (true) {
@@ -495,7 +495,6 @@ static int run_selfplay_patch_cycle(int root_id, int num_games, int play_depth, 
                 int exit_leaf_id = -1;
                 int exit_side = 0;
                 float exit_pred = 0.0f;
-                int last_expanded_id = root_id;
 
                 for (int step = 0; step < 90; ++step) {
                     uint64_t me = (side == BLACK) ? b : wh;
@@ -511,7 +510,6 @@ static int run_selfplay_patch_cycle(int root_id, int num_games, int play_depth, 
                     int sym = 0;
                     int nid = lookup_canon_node(me, opp, sym);
                     if (nid >= 0 && g_nodes[nid].expanded && !g_nodes[nid].children.empty()) {
-                        last_expanded_id = nid;
                         const BookNode& nd = g_nodes[nid];
                         // 75% play best book move; 25% explore near-best rival move (gap <= 1.5) to probe counter-traps!
                         std::vector<std::pair<float, uint8_t>> opts;
@@ -640,7 +638,7 @@ static void emit_book_file(const char* out_path, int root_id, float trap_eps, fl
             uint64_t tme = transform_bb(nd.cme, t);
             uint64_t topp = transform_bb(nd.copp, t);
             uint8_t tsq = static_cast<uint8_t>(transform_sq(chosen_sq, t));
-            uint64_t tk = hash_pos(tme, topp, false);
+            uint64_t tk = hash_book(tme, topp);
             out_map[tk] = {tk, tsq, sc};
         }
     }

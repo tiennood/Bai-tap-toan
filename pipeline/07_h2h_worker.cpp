@@ -20,8 +20,7 @@ int main() {
     std::cin.tie(nullptr);
     setvbuf(stdout, nullptr, _IONBF, 0);
 
-    OpeningBook book;
-    bool has_book = false;
+    std::vector<OpeningBook> books;
     std::unique_ptr<ParallelSolver> solver;
 
     std::string line;
@@ -33,19 +32,25 @@ int main() {
         if (cmd == "QUIT") {
             break;
         } else if (cmd == "INIT") {
-            std::string eval_path, book_path;
-            iss >> eval_path >> book_path;
+            std::string eval_path, book_spec;
+            iss >> eval_path >> book_spec;
             int nb = 0;
             if (!eval_path.empty() && eval_path != "none") {
                 nb = load_pattern_eval_file(eval_path.c_str());
             }
-            has_book = false;
-            if (!book_path.empty() && book_path != "none") {
-                has_book = book.load(book_path.c_str());
+            books.clear();
+            if (!book_spec.empty() && book_spec != "none") {
+                std::stringstream bss(book_spec);
+                std::string bp;
+                while (std::getline(bss, bp, ',')) {
+                    if (bp.empty() || bp == "none") continue;
+                    OpeningBook bk;
+                    if (bk.load(bp.c_str())) books.push_back(std::move(bk));
+                }
             }
             solver = std::make_unique<ParallelSolver>();
-            std::printf("READY boards=%d book=%d threads=%d tt_mb=%zu\n",
-                        nb, has_book ? 1 : 0,
+            std::printf("READY boards=%d book=%zu threads=%d tt_mb=%zu\n",
+                        nb, books.size(),
                         cpu_topo().effective_search_threads(),
                         (cpu_topo().shared_tt_buckets * sizeof(TTBucket)) >> 20);
         } else if (cmd == "CLEAR") {
@@ -75,28 +80,33 @@ int main() {
             }
             uint64_t me = (side == BLACK) ? bd.black : bd.white;
             uint64_t opp = (side == BLACK) ? bd.white : bd.black;
-            if (use_book && has_book) {
-                int32_t bsc = 0;
-                uint8_t bsq = book.probe(me, opp, bd.blocked, bsc);
-                if (bsq < 64 && ((leg >> bsq) & 1ULL)) {
-                    std::printf("BEST %d 0 0 0 %.2f 0 0 1\n", (int)bsq, (double)bsc);
-                    continue;
+            if (use_book && !books.empty()) {
+                for (const auto& bk : books) {
+                    int32_t bsc = 0;
+                    uint8_t bsq = bk.probe(me, opp, bd.blocked, bsc);
+                    if (bsq < 64 && ((leg >> bsq) & 1ULL)) {
+                        std::printf("BEST %d 0 0 0 %.2f 0 0 1\n", (int)bsq, (double)bsc);
+                        goto next_cmd;
+                    }
                 }
             }
             if (!solver) solver = std::make_unique<ParallelSolver>();
-            uint64_t nodes = 0;
-            auto t0 = Clock::now();
-            auto res = solver->solve(bd, side, time_ms, &nodes, false, allow_wdl != 0);
-            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
-            if (res.empty()) {
-                std::printf("BEST %d 0 0 0 0.0 %llu %lld 0\n", ctz64(leg),
-                            (unsigned long long)nodes, (long long)ms);
-            } else {
-                std::printf("BEST %d %d %d %d %.3f %llu %lld 0\n",
-                            (int)res[0].sq, (int)res[0].depth,
-                            res[0].is_exact ? 1 : 0, res[0].is_wdl ? 1 : 0,
-                            (double)res[0].score, (unsigned long long)nodes, (long long)ms);
+            {
+                uint64_t nodes = 0;
+                auto t0 = Clock::now();
+                auto res = solver->solve(bd, side, time_ms, &nodes, false, allow_wdl != 0);
+                auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                if (res.empty()) {
+                    std::printf("BEST %d 0 0 0 0.0 %llu %lld 0\n", ctz64(leg),
+                                (unsigned long long)nodes, (long long)ms);
+                } else {
+                    std::printf("BEST %d %d %d %d %.3f %llu %lld 0\n",
+                                (int)res[0].sq, (int)res[0].depth,
+                                res[0].is_exact ? 1 : 0, res[0].is_wdl ? 1 : 0,
+                                (double)res[0].score, (unsigned long long)nodes, (long long)ms);
+                }
             }
+            next_cmd:;
         }
     }
     return 0;

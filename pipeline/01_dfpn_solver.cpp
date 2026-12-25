@@ -357,7 +357,7 @@ static void extract_proof_dag(uint64_t cme, uint64_t copp, bool is_or, int empti
             uint64_t tme = xform_bb(cme, s);
             uint64_t topp = xform_bb(copp, s);
             uint8_t tsq = static_cast<uint8_t>(xform_sq(win_sq, s));
-            uint64_t bk = hash_pos(tme, topp, false);
+            uint64_t bk = hash_book(tme, topp);
             out_map[bk] = {bk, tsq, sc};
         }
         extract_proof_dag(w_cme, w_copp, false, empties - 1, visited, out_map, proved_or_nodes, proved_and_nodes);
@@ -387,9 +387,11 @@ int main(int argc, char** argv) {
     int time_limit_s = atoi(argv[6]);
     const char* out_path = argv[7];
     const char* merge_path = argc > 8 ? argv[8] : nullptr;
+    const char* eval_path  = argc > 9 ? argv[9] : "models/eval_20xu_v5.bin";
 
     g_topo = Topology::build(g_blocked);
-    int ld = load_pattern_eval_file("build/books/eval_20xu.bin");
+    int ld = load_pattern_eval_file(eval_path);
+    if (ld <= 0) ld = load_pattern_eval_file("models/eval_20xu_v4_hybrid.bin");
 
     uint64_t start_b = (1ULL << 28) | (1ULL << 35);
     uint64_t start_w = (1ULL << 27) | (1ULL << 36);

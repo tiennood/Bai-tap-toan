@@ -21,6 +21,56 @@ static uint64_t ref_flips(uint64_t me, uint64_t opp, int sq) {
     return fl;
 }
 
+static uint64_t ref_stable_exact(uint64_t discs, uint64_t occ, uint64_t blk) {
+    uint64_t full[4] = {0, 0, 0, 0};
+    static constexpr int dr[4] = {0, 1, 1, 1};
+    static constexpr int dc[4] = {1, 0, 1, -1};
+    uint64_t emp = ~(occ | blk);
+    for (int sq = 0; sq < 64; ++sq) {
+        if (!((discs >> sq) & 1ULL)) continue;
+        int r0 = sq >> 3, c0 = sq & 7;
+        for (int a = 0; a < 4; ++a) {
+            bool has_empty = false;
+            for (int sgn : {-1, 1}) {
+                int r = r0 + sgn * dr[a], c = c0 + sgn * dc[a];
+                while (r >= 0 && r < 8 && c >= 0 && c < 8) {
+                    int s = (r << 3) | c;
+                    if ((blk >> s) & 1ULL) break;
+                    if ((emp >> s) & 1ULL) { has_empty = true; break; }
+                    r += sgn * dr[a]; c += sgn * dc[a];
+                }
+                if (has_empty) break;
+            }
+            if (!has_empty) full[a] |= (1ULL << sq);
+        }
+    }
+    uint64_t stable = 0;
+    for (int it = 0; it < 64; ++it) {
+        uint64_t wall = stable | blk;
+        uint64_t next = 0;
+        for (int sq = 0; sq < 64; ++sq) {
+            if (!((discs >> sq) & 1ULL)) continue;
+            int r0 = sq >> 3, c0 = sq & 7;
+            bool ok = true;
+            for (int a = 0; a < 4; ++a) {
+                if ((full[a] >> sq) & 1ULL) continue;
+                bool side_ok = false;
+                for (int sgn : {-1, 1}) {
+                    int r = r0 + sgn * dr[a], c = c0 + sgn * dc[a];
+                    if (r < 0 || r >= 8 || c < 0 || c >= 8 || ((wall >> ((r << 3) | c)) & 1ULL)) {
+                        side_ok = true; break;
+                    }
+                }
+                if (!side_ok) { ok = false; break; }
+            }
+            if (ok) next |= (1ULL << sq);
+        }
+        if (next == stable) break;
+        stable = next;
+    }
+    return stable;
+}
+
 int main(int argc, char** argv) {
     std::mt19937_64 rng(999999);
     uint64_t masks[4] = {0, MASK_4HOLE, MASK_OCT12, MASK_CROSS16};
@@ -32,6 +82,18 @@ int main(int argc, char** argv) {
         if (compute_flips_bb(a, b, sq) != ref_flips(a, b, sq)) { printf("FLIPS MISMATCH at %d sq=%d\n", i, sq); return 2; }
     }
     printf("BIT-EXACT SIMD MOVES/FLIPS 1,000,000 POSITIONS: 0 MISMATCHES (PASS!)\n");
+
+    for (int i = 0; i < 100000; ++i) {
+        uint64_t blk = masks[i & 3];
+        uint64_t occ = (rng() | (rng() & rng())) & ~blk; // dense endgame-like occupancy!
+        uint64_t a = occ & rng(), b = occ & ~a;
+        if (stable_discs_exact(a, occ, blk) != ref_stable_exact(a, occ, blk)) {
+            printf("STABLE_EXACT MISMATCH at %d (a=%016llx occ=%016llx blk=%016llx)\n",
+                   i, (unsigned long long)a, (unsigned long long)occ, (unsigned long long)blk);
+            return 4;
+        }
+    }
+    printf("BIT-EXACT FULL-SEGMENT STABILITY 100,000 DENSE POSITIONS: 0 MISMATCHES (PASS!)\n");
 
     const char* eval_path = (argc >= 2) ? argv[1] : "models/eval_20xu_v4_hybrid.bin";
     if (load_pattern_eval_file(eval_path) == 3) {

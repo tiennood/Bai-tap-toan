@@ -1,6 +1,6 @@
-# Bài tập toán — Thuật toán & Quy trình Kiến tạo Bộ giải Cờ Lật Tổng quát
+# Bài tập toán — Thuật toán & Quy trình Liên tục CPU ↔ GPU cho Cờ Lật Tổng quát (`v5`)
 
-Kho lưu trữ thuần thuật toán (không chứa UI/Android/tự động hóa) tổng hợp đầy đủ **lõi tính toán C++17 Bitboard** cùng **toàn bộ quy trình 7 giai đoạn** để tạo, huấn luyện, hiệu chỉnh, săn lỗi và chứng minh toán học một thuật toán tìm kiếm trò chơi hai người có thông tin hoàn hảo (Generalized Othello/Reversi trên 4 cấu trúc tô-pô bàn cờ).
+Kho lưu trữ thuần thuật toán (không chứa UI/Android/tự động hóa) tổng hợp **lõi tìm kiếm C++17 Bitboard x86_64/ARM64** cùng **quy trình 3 tầng liên tục CPU ↔ GPU không chạm tay** để tạo, huấn luyện, hợp nhất mô hình (Linear Model Soup), hiệu chuẩn MPC động, đào/vá sách khai cuộc và chứng minh toán học trên 4 cấu trúc tô-pô bàn cờ.
 
 ---
 
@@ -40,76 +40,90 @@ Xét trò chơi tổng bằng không (Zero-Sum), hữu hạn, tất định trê
 
 ---
 
-## 2. Sơ đồ Quy trình 7 Giai đoạn tạo ra thuật toán
+## 2. Kiến trúc 3 tầng liên tục CPU ↔ GPU (`v5`)
 
 ```mermaid
 flowchart LR
-    S1["1. Nền tảng Bitboard SIMD & Bất biến"] --> S2["2. Tự đấu 24k ván & Huấn luyện N-Tuple OTHE v4"]
-    S2 --> S3["3. Vòng lặp Loss-Killer 16 luồng"]
-    S3 --> S4["4. Đóng gói lai tối ưu theo từng bàn"]
-    S4 --> S5["5. Hồi quy MPC & Kiểm định A/B Elo"]
-    S5 --> S6["6. Đào sách DOE & Săn lỗ hổng đối xứng D4"]
-    S6 --> S7["7. Lazy SMP, 2-Way TT & Chứng minh mù 1.140 ván"]
+    L3["Tầng 3: Python Orchestrator\npipeline/run_pipeline.py"] --> CPU["Tầng 1: C++17 AVX2+BMI2 (CPU)\nSelf-Play D7+EX16 / Loss-Killer / Book DAG / Arena"]
+    L3 --> GPU["Tầng 2: OpenCL C99 (GPU RTX)\nD3_GPU Self-Play / Joint 16ph AdamW / Model Soup"]
+    CPU -- "SHRD v1 (24B/mẫu)" --> GPU
+    GPU -- "OTHE v5 + Linear Soup" --> CPU
+    CPU -- "Auto MPC (A, sigma, z*)" --> CFG["models/mpc_v5.cfg\n(nạp động, 0 biên dịch lại)"]
 ```
 
-Chi tiết toán học, công thức hồi quy, chứng minh phản đối xứng màu và thiết kế song song xem tại [docs/QUY_TRINH_TAO_THUAT_TOAN.md](docs/QUY_TRINH_TAO_THUAT_TOAN.md).
+Chi tiết toán học, thiết kế 3 tầng, Full-Segment Exact Stability và Linear Model Soup xem tại [docs/QUY_TRINH_TAO_THUAT_TOAN.md](docs/QUY_TRINH_TAO_THUAT_TOAN.md).
 
 ---
 
 ## 3. Cấu trúc kho mã nguồn
 
 ```text
-Bài tập toán/
-├── README.md                          # Tổng quan & hướng dẫn chạy nhanh
-├── Makefile                           # Biên dịch & kiểm chứng toàn bộ bằng 1 lệnh
+Bai-tap-toan/
+├── README.md                              # Tổng quan, số liệu đo thực nghiệm & chạy nhanh
+├── Makefile                               # Biên dịch & kiểm chứng toàn bộ bằng 1 lệnh
 ├── docs/
-│   └── QUY_TRINH_TAO_THUAT_TOAN.md    # Tài liệu quy trình 7 bước từ 0 → giới hạn vật lý
+│   └── QUY_TRINH_TAO_THUAT_TOAN.md        # Tài liệu đầy đủ quy trình kiến tạo & nâng cấp v5
 ├── engine/
-│   ├── othello_engine.hpp             # Lõi thuật toán C++17 độc lập (header-only, 0 phụ thuộc ngoài)
-│   └── othello_cli.cpp                # CLI chạy solve / bench / perft / selfplay
+│   ├── othello_engine.hpp                 # Lõi C++17 độc lập (AVX2, BMI2 PEXT, 4-Way 256MB TT, Full-Segment Stability, Runtime MPC)
+│   └── othello_cli.cpp                    # CLI chạy bench / bench-deep / solve / selfplay / perft (hỗ trợ đa sách)
 ├── models/
-│   ├── eval_20xu_v4_hybrid.bin        # Trọng số N-Tuple lai tối ưu (11.34 MB, sha256=653b9688fee561ff)
-│   └── cross.bin                      # Sách khai cuộc Cross-16 (41.634 thế, sha256=11d80927a74265ab)
+│   ├── eval_20xu_v5.bin                   # Trọng số OTHE v5 Gen-2 Soup Champion (36.0 MB, 12 mẫu x 16 pha nội suy mượt, sha256=4e1dd810b8de10b0)
+│   ├── mpc_v5.cfg                         # Bảng Multi-ProbCut nạp động (Z=240,240,240, sha256=f0436953f843daa5)
+│   ├── 4hole_v5.bin                       # Sách khai cuộc 4-Hole đã qua cổng 500ms (12,918 thế, sha256=9cc69aaa930b7979)
+│   ├── oct12_v5.bin                       # Sách khai cuộc Octagon-12 đã qua cổng 500ms (12,602 thế, sha256=47eab755b9f86add)
+│   ├── eval_20xu_v4_hybrid.bin            # Mô hình nền v4_hybrid đối chiếu (11.34 MB)
+│   ├── cross.bin                          # Sách khai cuộc Cross-16 đời v4 đối chiếu (41,634 thế)
+│   └── pipeline_history.json              # Nhật ký kiểm định JSON của pipeline
 └── pipeline/
-    ├── 01_test_simd_exact.cpp         # Kiểm chứng bit-exact AVX2/NEON vs scalar
-    ├── 01_dfpn_solver.cpp             # Bộ giải df-pn (Proof-Number Search) song song
-    ├── 02_train_v4.cpp                # Tự đấu & huấn luyện N-Tuple OTHE v4 (10-sq/8-sq × 12 pha)
-    ├── 03_batch_loss_killer_v4.cpp    # Săn trận thua song song 16 luồng & tái huấn luyện có cổng chặn
-    ├── 04_pack_hybrid_v4.py           # Ghép mô hình lai tối ưu theo từng cấu trúc bàn
-    ├── 05_calibrate_mpc_v4.cpp        # Hồi quy tuyến tính (a, sigma) cho Multi-ProbCut
-    ├── 05_ab_mpc_v4.cpp               # Kiểm định A/B ngang giờ chọn ngưỡng tin cậy z*
-    ├── 05_ab_stab_game.cpp            # Kiểm định A/B trọng số ổn định biên (stab_w)
-    ├── 06_fast_batch_doe.cpp          # Đào sách khai cuộc Batch Minimax DOE
-    ├── 06_book_blunder_hunter.cpp     # Săn lỗ hổng sách & vá phẫu thuật đối xứng D4
-    ├── 07_verify_engine.cpp           # Kiểm chứng toàn vẹn: dilate_8, Exact Lazy SMP (0 exact flips)
-    ├── 07_proof_1k_v300.cpp           # Chứng minh mù Zero-Overfit 1.140 ván đa tầng
-    └── 07_ladder_v300.cpp             # Thang đo thực chiến 6 cấp độ đối thủ (L1 → L6)
+    ├── kernels/
+    │   └── ntuple_train_v5.cl             # Kernel OpenCL C99 (Joint 16ph AdamW, D2/D3_GPU Self-Play, GPU Match Arena)
+    ├── run_pipeline.py                    # Tầng 3: Bộ điều phối liên tục CPU <-> GPU không chạm tay
+    ├── 01_test_simd_exact.cpp             # Kiểm chứng bit-exact: 1M SIMD + 100k Full-Segment Stability + 1M BMI2 PEXT
+    ├── 01_dfpn_solver.cpp                 # Bộ giải df-pn (Proof-Number Search) song song
+    ├── 02_train_v5.cpp                    # Tầng 1: CPU Producer (D7+EX16 PVS -> SHRD v1) & CPU Trainer OTHE v5
+    ├── 02_gpu_trainer_v5.cpp              # Tầng 2: Host OpenCL nạp động (0 phụ thuộc SDK) + Warm-Start + GPU Linear Model Soup
+    ├── 03_batch_loss_killer_v5.cpp        # Săn trận thua 16 luồng D9+EX16 + EMA Soup Fallback cho OTHE v5
+    ├── 05_calibrate_mpc_v4.cpp            # Hồi quy (a, sigma) ghi trực tiếp ra models/mpc_v5.cfg
+    ├── 05_ab_mpc_v4.cpp                   # A/B ngang giờ tự chọn z* ghi trực tiếp vào models/mpc_v5.cfg
+    ├── 06_fast_batch_doe.cpp              # Đào sách khai cuộc Batch Minimax DOE (2GB TT, sửa chuẩn khóa hash_book)
+    ├── 06_book_blunder_hunter.cpp         # Săn lỗ hổng sách & vá phẫu thuật đối xứng D4 qua Exact Playoff
+    ├── 07_verify_engine.cpp               # Kiểm chứng toán học: dilate_8, EX12..16, WDL18..20, Partial Salvage, RAII/GENERIC
+    ├── 07_h2h_worker.cpp                  # Worker độc lập đa tiến trình cho đấu trường ngang giờ
+    ├── 07_ab_arena.py                     # Đấu trường ngang thời gian cô lập tiến trình (color-swapped, đếm ex_flip)
+    └── (02_train_v4 / 03_batch_loss_killer_v4 / 04_pack_hybrid_v4 / 05_ab_stab_game / 07_proof_1k_v300 / 07_ladder_v300)
 ```
 
 ---
 
-## 4. Kết quả kiểm chứng thực nghiệm
+## 4. Kết quả kiểm chứng thực nghiệm (`feat/engine-v5` trên Intel i5-13500H 16T + RTX 3050 6GB)
 
 | Hạng mục kiểm chứng | Kết quả đo được | Ghi chú |
 |---|---|---|
-| **Exactness (`ex_flip`)** | **`0 / 866` (`0.00%`)** + **`0 / 90`** Lazy SMP | Tuyệt đối không sai kết quả tàn cuộc |
-| **Chứng minh mù Tier 1 (330 ván vs D4-Heur)** | **`323W-3D-4L` (`98.3%`)** | `4-Hole 110/110`, `Oct12 110/110` |
-| **Chứng minh mù Tier 2 (330 ván vs D6-Heur)** | **`315W-4D-11L` (`96.1%`, `+24.13` quân)** | Giảm gần một nửa số ván thua so với đời cũ |
-| **Thang 6 cấp độ (1.050 ván, L1–L3)** | **`569W-0D-1L` (`99.8%`)** | `L4: 96.8%`, `L5 (live): 95.0%`, `L6 (ngang cơ): 50.0%` |
-| **Hiệu chỉnh MPC ngang giờ (`80ms`, 360 ván)** | `4H +34.9 Elo`, `Oct12 +161.2 Elo`, `Cross16 +64.4 Elo` | Chọn $z^* = \{2.40, 2.10, 2.40\}$ |
-| **Lazy SMP + 2-Way 128MB TT (`v3.2` vs `v3.1`)** | **`48W-2D-40L` (`+31.0 Elo`, `+1.08 ply` @ `60ms`)** | Trên ARM64 SM8650: `+1..+3 ply`, `3.95×` tốc độ EX21, `54.2M NPS` |
+| **Bit-exactness (`01_test_simd_exact`)** | **`0/1,000,000` SIMD**, **`0/1,000,000` BMI2 PEXT**, **`0/100,000` Full-Segment Stability** | Tuyệt đối khớp hàm tham chiếu |
+| **Exactness & WDL (`07_verify_engine`)** | **`PASS (total_err=0)`** (`0/90` EX12..16, `0/18` WDL18..20, `0` salvage/RAII) | `ex_flip = 0` trên mọi giải đấu |
+| **Tốc độ tìm kiếm (`bench` / `bench-deep`)** | **`78.94 MNPS`** (`bench`) / **`129.36 MNPS`** (`bench-deep`) | `4H_ex20 157ms` (`3.6×` vs `main`), `C16_ex20 196ms` (`4.4×`), `4H_ex22 84ms` |
+| **`OTHE v5` Gen-1 vs `v4_hybrid` (480 ván mù `D8+EX16`)** | **`298W-41D-141L` (`66.4%`, `+118.0 Elo`)** | `4H +129.4`, `Oct12 +112.3`, `C16 +112.3` Elo |
+| **`OTHE v5` Gen-2 Soup vs Gen-1 (480 ván mù `D8+EX16`)** | **`261W-27D-192L` (`57.2%`, `+50.4 Elo` cộng thêm)** | Thắng **3/3 bàn**: `4H +63.7`, `Oct12 +45.9`, `C16 +41.5` Elo |
+| **MPC v5 A/B ngang giờ (`80ms`, 360 ván)** | **`101W-19D-60L` (`61.4%`, `+80.6 Elo`)** ở $z^*=\{2.40,2.40,2.40\}$ | `4H +88.7`, `Oct12 +94.9`, `C16 +58.5` Elo |
+| **Cổng sách `500ms/nước` vs NO-BOOK (16 ván/bàn)** | **`4-Hole`: `9W-0D-7L` (`+43.7 Elo`)**, **`Oct12`: `9W-2D-5L` (`+88.7 Elo`)** | `Cross-16` D11/D14 thua NO-BOOK (`D16.73`) → loại đúng kỷ luật |
+| **Chứng minh tổng lực H2H #1 (`500ms`, NO-BOOK, 30 ván vs `main`)** | **`16W-1D-13L` (`55.0%`, `+34.9 Elo`, `avg=+2.97`, `ex_flip=0/16`)** | `4H +70.4 Elo`, `C16 +34.9 Elo (+1.38 ply)` |
+| **Chứng minh tổng lực H2H #2 (`500ms`, thực chiến có sách, 30 ván vs `main`)** | **`16W-5D-9L` (`61.7%`, `+82.6 Elo`, `avg=+2.43`, `ex_flip=0/16`)** | Thắng **3/3 bàn**: `4H 7W-1D-2L (+190.8 Elo)`, `Oct12 5W-1D-4L`, `C16 4W-3D-3L (+1.62 ply)` |
 
 ---
 
-## 5. Biên dịch & Chạy nhanh (Linux / WSL / macOS / ARM64)
+## 5. Biên dịch & Chạy nhanh
 
 ```bash
-# 1. Biên dịch CLI và chạy kiểm chứng toàn vẹn + benchmark
+# 1. Biên dịch lõi + kiểm chứng toàn vẹn + benchmark (Linux/WSL/macOS; trên Windows dùng CXX="zig c++")
 make all
 make bench
+make bench-deep
 
-# 2. Chạy giải một thế cờ hoặc tự đấu hoàn chỉnh trên từng bàn
+# 2. Chạy CLI giải thế cờ hoặc tự đấu (tự nạp models/eval_20xu_v5.bin + models/mpc_v5.cfg)
 ./bin/othello_cli perft cross16 6
-./bin/othello_cli solve cross16 1000 models/eval_20xu_v4_hybrid.bin models/cross.bin
-./bin/othello_cli selfplay 4hole 150 models/eval_20xu_v4_hybrid.bin models/cross.bin
+./bin/othello_cli solve 4hole 1000 models/eval_20xu_v5.bin models/4hole_v5.bin,models/oct12_v5.bin
+./bin/othello_cli selfplay oct12 500 models/eval_20xu_v5.bin models/4hole_v5.bin,models/oct12_v5.bin
+
+# 3. Chạy vòng lặp tiến hóa liên tục CPU <-> GPU + tự hiệu chuẩn MPC + đào/gate sách 3 bàn
+python3 pipeline/run_pipeline.py --generations 1 --games 24000 --gen-depth 7 --exact-at 16 --books
 ```
