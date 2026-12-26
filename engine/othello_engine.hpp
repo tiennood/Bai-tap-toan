@@ -1905,45 +1905,12 @@ static inline const TrainedBoardEval* resolve_pat_eval(uint64_t blk) {
     return (tl_pat_bank ? tl_pat_bank : (g_override_bank ? g_override_bank : &g_pat_bank))->find(blk);
 }
 
-static inline int32_t evaluate_pos_with_pe(uint64_t me, uint64_t opp, const Topology& topo,
-                                           const TrainedBoardEval* pe) {
-    uint64_t my_moves = legal_moves_bb(me, opp, topo.blocked);
-    uint64_t op_moves = legal_moves_bb(opp, me, topo.blocked);
-    int32_t my_m = popcnt64(my_moves);
-    int32_t op_m = popcnt64(op_moves);
-    if (my_m == 0 && op_m == 0) {
-        int32_t diff = popcnt64(me) - popcnt64(opp);
-        return diff > 0 ? (50000 + diff) : (diff < 0 ? (-50000 + diff) : 0);
-    }
-
-    uint64_t empty = ~(me | opp | topo.blocked);
-    int32_t empties = popcnt64(empty);
-
-    // Use board-specific trained N-tuple pattern evaluator + exact stability/arm-parity hybrid!
-    if (pe) {
-        int32_t pat_ev = pe->eval_discs_x16(me, opp, my_moves, op_moves, topo, empty, empties);
-        // OTHE v5 (12 patterns x 16 smooth phases) already learns corner/edge stability directly;
-        // skipping redundant stable_discs() on v5 leaves gains +3-5% midgame MNPS and +29 Elo (60g A/B).
-        const int stab_w = (tl_stab_w >= 0) ? tl_stab_w
-                         : ((pe->model_version >= 5) ? 0 : g_stab_w_default);
-        int32_t bonus = 0;
-        if (stab_w != 0) {
-            int32_t my_stab = (me & topo.corners) ? popcnt64(stable_discs(me, topo.blocked)) : 0;
-            int32_t op_stab = (opp & topo.corners) ? popcnt64(stable_discs(opp, topo.blocked)) : 0;
-            bonus = (my_stab - op_stab) * stab_w;
-        }
-        if (topo.kind == BoardKind::CROSS_16 && empties <= 28) {
-            for (int a = 0; a < 4; ++a) {
-                int ae = popcnt64(empty & topo.parity_regions[a]);
-                if (ae & 1) {
-                    if (my_moves & topo.parity_regions[a]) bonus += 16;
-                    if (op_moves & topo.parity_regions[a]) bonus -= 12;
-                }
-            }
-        }
-        return std::clamp<int32_t>(pat_ev + bonus, -45000, 45000);
-    }
-
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static int32_t evaluate_pos_fallback(uint64_t me, uint64_t opp, const Topology& topo,
+                                     uint64_t my_moves, uint64_t op_moves,
+                                     int32_t my_m, int32_t op_m, uint64_t empty, int32_t empties) {
     int32_t my_c = popcnt64(me & topo.corners);
     int32_t op_c = popcnt64(opp & topo.corners);
     int32_t my_stab = (my_c > 0) ? popcnt64(stable_discs(me, topo.blocked)) : 0;
@@ -2066,6 +2033,45 @@ static inline int32_t evaluate_pos_with_pe(uint64_t me, uint64_t opp, const Topo
                     (my_m - op_m) * mob_w + (my_pot - op_pot) * pot_w +
                     (op_front - my_front) * front_w + pos + disc_diff * disc_w + parity;
     return std::clamp<int32_t>(total, -45000, 45000);
+}
+
+static inline int32_t evaluate_pos_with_pe(uint64_t me, uint64_t opp, const Topology& topo,
+                                           const TrainedBoardEval* pe) {
+    uint64_t my_moves = legal_moves_bb(me, opp, topo.blocked);
+    uint64_t op_moves = legal_moves_bb(opp, me, topo.blocked);
+    int32_t my_m = popcnt64(my_moves);
+    int32_t op_m = popcnt64(op_moves);
+    if (my_m == 0 && op_m == 0) {
+        int32_t diff = popcnt64(me) - popcnt64(opp);
+        return diff > 0 ? (50000 + diff) : (diff < 0 ? (-50000 + diff) : 0);
+    }
+
+    uint64_t empty = ~(me | opp | topo.blocked);
+    int32_t empties = popcnt64(empty);
+
+    // Use board-specific trained N-tuple pattern evaluator + exact stability/arm-parity hybrid!
+    if (__builtin_expect(pe != nullptr, 1)) {
+        int32_t pat_ev = pe->eval_discs_x16(me, opp, my_moves, op_moves, topo, empty, empties);
+        const int stab_w = (tl_stab_w >= 0) ? tl_stab_w
+                         : ((pe->model_version >= 5) ? 0 : g_stab_w_default);
+        int32_t bonus = 0;
+        if (__builtin_expect(stab_w != 0, 0)) {
+            int32_t my_stab = (me & topo.corners) ? popcnt64(stable_discs(me, topo.blocked)) : 0;
+            int32_t op_stab = (opp & topo.corners) ? popcnt64(stable_discs(opp, topo.blocked)) : 0;
+            bonus = (my_stab - op_stab) * stab_w;
+        }
+        if (topo.kind == BoardKind::CROSS_16 && empties <= 28) {
+            for (int a = 0; a < 4; ++a) {
+                int ae = popcnt64(empty & topo.parity_regions[a]);
+                if (ae & 1) {
+                    if (my_moves & topo.parity_regions[a]) bonus += 16;
+                    if (op_moves & topo.parity_regions[a]) bonus -= 12;
+                }
+            }
+        }
+        return std::clamp<int32_t>(pat_ev + bonus, -45000, 45000);
+    }
+    return evaluate_pos_fallback(me, opp, topo, my_moves, op_moves, my_m, op_m, empty, empties);
 }
 
 static inline int32_t evaluate_pos(uint64_t me, uint64_t opp, const Topology& topo) {
@@ -2327,7 +2333,7 @@ struct Worker {
                          bool exact, const Topology& topo, const TrainedBoardEval* pe,
                          std::atomic<bool>& global_abort,
                          bool allow_mpc, bool use_tt_param, int thread_id) {
-        if (exact && depth <= 4) {
+        if (exact && depth <= 6) {
             return negamax_end_fast(me, opp, ~(me | opp | topo.blocked), depth, alpha, beta, false);
         }
 
@@ -2439,18 +2445,21 @@ struct Worker {
                 int32_t a_x256 = pe->mpc_a[stg][pidx];
                 int32_t sig_val = pe->mpc_sigma[stg][pidx];
                 int32_t z_eff = (tl_mpc_z_override > 0) ? tl_mpc_z_override : pe->mpc_z;
-                int32_t margin = (sig_val * z_eff) / 100;
+                // Recursive MPC on deep shallow probes (d_s >= 4) with +30 variance-compounding safety margin:
+                // avoids brute-force D8..D12 probes at D14..D22 while preserving full tactical precision!
+                bool rec_mpc = (d_s >= 4);
+                int32_t margin = (sig_val * (rec_mpc ? (z_eff + 30) : z_eff)) / 100;
                 int32_t hi = div_ceil_i32((beta + margin) * 256, a_x256);
                 if (hi < 35000) {
                     int32_t v = negamax_impl(me, opp, static_cast<int8_t>(d_s), hi - 1, hi, false, topo, pe,
-                                             global_abort, false, true, thread_id);
+                                             global_abort, rec_mpc, true, thread_id);
                     if (aborted) return 0;
                     if (v >= hi) return beta;
                 }
                 int32_t lo = div_floor_i32((alpha - margin) * 256, a_x256);
                 if (lo > -35000) {
                     int32_t v = negamax_impl(me, opp, static_cast<int8_t>(d_s), lo, lo + 1, false, topo, pe,
-                                             global_abort, false, true, thread_id);
+                                             global_abort, rec_mpc, true, thread_id);
                     if (aborted) return 0;
                     if (v <= lo) return alpha;
                 }
@@ -2529,7 +2538,7 @@ struct Worker {
                     int32_t ffo = (op_mob == 0 ? 520 : (300 - op_mob * 36 - op_cmob * 72));
                     if (topo.corners & (1ULL << sq)) ffo += 110;
                     if (odd_regions & (1ULL << sq)) ffo += 65;
-                    if (depth >= 13 && pe != nullptr) {
+                    if (depth >= 11 && pe != nullptr) {
                         int32_t ev = -evaluate_pos_with_pe(nopp, nme, topo, pe);
                         ffo += std::clamp(ev >> 1, -240, 240);
                     }
@@ -2542,6 +2551,18 @@ struct Worker {
                     base += std::min<int32_t>(history[sq] >> 4, 180);
                     uint64_t op_moves = legal_moves_bb(nopp, nme, topo.blocked);
                     base += 90 - popcnt64(op_moves) * 12 - popcnt64(op_moves & topo.corners) * 32;
+                    // Edax-style Shallow-Eval / Shallow-Search Move Ordering on upper tree (d>=9 / d>=13)!
+                    if (depth >= 9 && pe != nullptr) {
+                        int32_t ev;
+                        if (depth >= 13) {
+                            ev = -negamax_impl(nopp, nme, 1, -INF, INF, false, topo, pe,
+                                               global_abort, false, true, thread_id);
+                            if (aborted) return 0;
+                        } else {
+                            ev = -evaluate_pos_with_pe(nopp, nme, topo, pe);
+                        }
+                        base += std::clamp(ev * 2, -6000, 6000);
+                    }
                     prio += base;
                 }
                 if (thread_id > 0 && sq != tt_move) {

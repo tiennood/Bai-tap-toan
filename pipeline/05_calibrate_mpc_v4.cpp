@@ -58,13 +58,16 @@ int main(int argc, char** argv) {
         RegStat stats[4][6]; // 4 stage buckets (0=early..3=late midgame) x 6 depth pairs
         std::mutex mu;
         std::vector<std::thread> ths;
-        for (int t = 0; t < 16; ++t) ths.emplace_back([&, t]() {
+        int n_th = 8;
+        if (const char* et = std::getenv("OTHELLO_THREADS")) n_th = std::clamp(std::atoi(et), 1, 16);
+        int games_per_th = std::max(1, (288 + n_th - 1) / n_th);
+        for (int t = 0; t < n_th; ++t) ths.emplace_back([&, t]() {
             Worker w;
             std::mt19937_64 rng(444444ULL + bi * 1000 + t);
             RegStat loc[4][6];
             std::atomic<bool> ab{false};
             tl_pat_bank = &ev_v4;
-            for (int g = 0; g < 18; ++g) {
+            for (int g = 0; g < games_per_th; ++g) {
                 uint64_t b = (1ULL<<28)|(1ULL<<35), wh = (1ULL<<27)|(1ULL<<36);
                 int side = BLACK;
                 int rand_p = 3 + (int)(rng() % 7);

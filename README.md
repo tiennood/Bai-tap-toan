@@ -102,7 +102,7 @@ Bai-tap-toan/
 |---|---|---|
 | **Bit-exactness (`01_test_simd_exact`)** | **`0/1,000,000` SIMD**, **`0/1,000,000` BMI2 PEXT** (`v5` & `v4_hybrid`), **`0/100,000` Full-Segment Stability** | Stabilizer-folded `96→54..60` + L2 `i8/i16` không mất bit |
 | **Exactness & WDL (`07_verify_engine`)** | **`PASS (total_err=0)`** (`0/90` EX12..16, `0/18` WDL18..20, `0` salvage/RAII) | `ex_flip = 0` trên mọi giải đấu |
-| **Tốc độ tìm kiếm (`bench` / `bench-deep`)** | **`94.48 MNPS`** (`bench`) / **`130.00 MNPS`** (`bench-deep`) | Midgame `60.1–63.1 MNPS` (`+63–69%`), `Oct_mid38 D19`, `C16_mid34 D20`, `Oct_ex22 169 MNPS` |
+| **Tốc độ tìm kiếm (`bench` / `bench-deep`)** | **`94.48 MNPS`** (`v5` 16T) / **`75.95 MNPS`** (`Search v6` 8T mát CPU, `+24.5%` so với `v5` 8T `60.98 MNPS`) | `Search v6` 8T: `Oct_mid38 D20 (+2 ply)`, `C16_mid34 D21 (+1 ply)`, `EX20` `135–166 MNPS` (`1.4–1.5×` nhanh hơn) |
 | **Tốc độ GPU OpenCL (RTX 3050 6GB)** | **`847–1,283` ván/s** (`D3_GPU` self-play), **`2.87s`** (`3,072` ván Match), **`0.53s`** (GPU Loss-Killer 8ep) | Folded `short2` 1-load + branchless Kogge-Stone + Anchor-AdamW |
 | **`OTHE v5` Gen-1 vs `v4_hybrid` (480 ván mù `D8+EX16`)** | **`298W-41D-141L` (`66.4%`, `+118.0 Elo`)** | `4H +129.4`, `Oct12 +112.3`, `C16 +112.3` Elo |
 | **`OTHE v5` Gen-2 Soup vs Gen-1 (480 ván mù `D8+EX16`)** | **`261W-27D-192L` (`57.2%`, `+50.4 Elo` cộng thêm)** | Thắng **3/3 bàn**: `4H +63.7`, `Oct12 +45.9`, `C16 +41.5` Elo |
@@ -112,6 +112,10 @@ Bai-tap-toan/
 | **Đấu thực chiến mới vs `main` (`300ms`, `36` ván `plies=2`, seed `20261226`)** | **`27W-1D-8L` (`76.4%`, `+204.0 Elo`, `avg=+3.44`, `ex_flip=0/27`)** | `4H 9W-3L`, `Oct12 7W-5L`, `C16 11W-1D-0L` (**bất bại**); tổng giờ `112.6s` vs `596.0s` (`5.29×` nhanh hơn, `max<=917ms`) |
 | **Grand Final H2H #1 (`500ms`, NO-BOOK, 30 ván vs `main`)** | **`16W-4D-10L` (`60.0%`, `+70.4 Elo`, `avg=+3.17`, `ex_flip=0/16`)** | Thắng **3/3 bàn**, sâu hơn `+1.08..+2.20 ply` (`60.7 / 121.8 / 125.6 MNPS`) |
 | **Grand Final H2H #2 (`500ms`, đủ `3/3` sách, 30 ván vs `main`)** | **`17W-4D-9L` (`63.3%`, `+94.9 Elo`, `avg=+3.93`, `ex_flip=0/17`)** | `4H 7W-1D-2L (+190.8 Elo)`, `Oct12 5W-5L (+0.26 ply)`, `C16 5W-3D-2L (+107.5 Elo, +2.19 ply)` |
+| **Search `v6` vs `v5` đóng băng (`250ms`, NO-BOOK, 60 ván `plies=4`, 8T)** | **`27W-8D-25L` (`51.7%`, `+11.6 Elo`, `avg=+0.50`, `ex_flip=0/27`)** | Dương quân, sâu hơn (`+0.24/+0.64/+0.53 ply`) và nhanh hơn (`+1.2%/+15.8%/+20.9%` MNPS) trên cả **3/3 bàn** (gộp 2 seed 120 ván: `57W-10D-53L`, `avg=+0.43`) |
+| **Search `v6` + Sharp vs `main` (`250ms`, 8T, `3/3` sách, `plies=2`, `--sprt 0,150`)** | **`22W-6D-8L` (`69.4%`, `+142.6 Elo`, `avg=+5.14`, `LLR=+3.98`, `ex_flip=0/22`)** | **`SPRT H1 ACCEPTED`** — thắng sạch **3/3 bàn**: `4H 9W-0D-3L (+190.8 Elo, avg=+12.58)`, `Oct12 6W-3D-3L (+88.7 Elo)`, `C16 7W-3D-2L (+154.1 Elo)` |
+
+> **Ghi nhận loại bỏ theo cổng ngang giờ (Ablation):** Đã kiểm định 7 biến thể Residual NNUE trên GPU (`OTN6 v1..v6`, `OTN7` Shared-PEXT 12-Pattern Vector Embedding, `OTN7-Lite`; `0/200k` bit-exact, `+13..18 Elo` ở độ sâu cố định `D7+EX14`) và Shallow ProbCut `d=3→0`, nhưng trên **190 ván ngang giờ (`200–250ms`, 8T)** Residual NNUE chỉ đạt **`87W-17D-86L` (`+1.8 Elo` — hòa thống kê)** do mất `-0.48..-0.72 ply` trước `OTHE v5` (`42 MNPS`), còn `d=3→0` làm tụt `Cross-16` và MNPS — đều đã được loại bỏ thay vì giữ mã thừa.
 
 ---
 

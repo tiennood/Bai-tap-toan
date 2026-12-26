@@ -114,5 +114,66 @@
     },
     "shipped": true,
     "path": "models/oct12_v5.bin"
+  },
+  {
+    "timestamp": "2026-12-26 19:15:00",
+    "stage": "search_v6_and_nnue_ablation",
+    "nnue_ablation_rejected": {
+      "variants_tested": ["OTN6_v1..v6", "OTN7_shared_pext_12pat", "OTN7_lite"],
+      "equal_time_games_200_250ms_8t": 190,
+      "W": 87,
+      "D": 17,
+      "L": 86,
+      "pct": 50.3,
+      "elo": 1.8,
+      "reason": "D7 fixed-depth +13..18 Elo offset by -0.48..-0.72 ply speed loss vs 42 MNPS OTHE v5"
+    },
+    "bench_8t_search_v6": {
+      "4H_mid44": "D19 37.27 MNPS",
+      "Oct_mid38": "D20 36.74 MNPS (+2 ply vs v5)",
+      "C16_mid34": "D21 30.89 MNPS (+1 ply vs v5)",
+      "4H_ex20": "186ms 134.55 MNPS",
+      "Oct_ex20": "1354ms 166.44 MNPS",
+      "C16_ex20": "184ms 152.83 MNPS",
+      "avg_MNPS": 75.95,
+      "baseline_v5_8t_avg_MNPS": 60.98
+    },
+    "gate1_vs_frozen_v5_250ms_plies4_8t": {
+      "games": 60,
+      "sec": 444.8,
+      "W": 27,
+      "D": 8,
+      "L": 25,
+      "pct": 51.7,
+      "elo": 11.6,
+      "ci": 83.5,
+      "avg_disc": 0.5,
+      "ex_flip_A": 0,
+      "per_board": {
+        "4hole": "10W-1D-9L (+17.4 Elo, avg=+0.70, +0.24 ply, 40.9 vs 40.4 MNPS)",
+        "oct12": "8W-3D-9L (-17.4 Elo, avg=+0.60, +0.64 ply, 58.5 vs 50.5 MNPS)",
+        "cross16": "9W-4D-7L (+34.9 Elo, avg=+0.20, +0.53 ply, 61.4 vs 50.8 MNPS)"
+      }
+    },
+    "gate2_vs_frozen_main_250ms_plies2_8t_sharp_book": {
+      "games": 36,
+      "sec": 677.2,
+      "W": 22,
+      "D": 6,
+      "L": 8,
+      "pct": 69.4,
+      "elo": 142.6,
+      "ci": 116.5,
+      "avg_disc": 5.14,
+      "sprt": "0,150 H1 ACCEPTED (LLR=+3.98)",
+      "ex_flip_A": 0,
+      "per_board": {
+        "4hole": "9W-0D-3L (+190.8 Elo, avg=+12.58)",
+        "oct12": "6W-3D-3L (+88.7 Elo, avg=+1.67)",
+        "cross16": "7W-3D-2L (+154.1 Elo, avg=+1.17)"
+      }
+    },
+    "shipped": true,
+    "path": "engine/othello_engine.hpp"
   }
 ]
