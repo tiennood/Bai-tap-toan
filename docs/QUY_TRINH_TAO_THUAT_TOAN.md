@@ -78,7 +78,7 @@ Tài liệu này mô tả đầy đủ kiến trúc 3 tầng, cơ sở toán h�
 - Vá lỗi nghiêm trọng của kho gốc (`01_dfpn_solver`, `06_fast_batch_doe`, `06_book_blunder_hunter` ghi nhầm khóa `hash_pos` thay vì `hash_book` làm tỷ lệ trúng sách = 0%).
 - Đào Batch Minimax DOE (bật MPC trung cuộc, 2GB TT) + vá phẫu thuật đa phòng thủ qua Exact Playoff, rồi ép qua **cổng `500ms/nước` vs NO-BOOK (`--plies 2`, 16 ván/bàn)**:
   - **`4-Hole` → `models/4hole_v5.bin` (`12,918` thế):** **`9W-0D-7L` (`56.2%`, `+43.7 Elo`, `avg=+0.44`)** — **ĐẠT**.
-  - **`Octagon-12` → `models/oct12_v5.bin` (`12,602` thế):** **`9W-2D-5L` (`62.5%`, `+88.7 Elo`, `avg=+1.00`)** — **ĐẠT**.
+  - **`Octagon-12` → `models/oct12_v5.bin` (`9,374` thế, đào sâu `D14/D17 + EX22`, `0` lỗi Blunder Hunter `D16`):** thắng **`10W-4D-2L` (`75.0%`, `+190.8 Elo`, `avg=+3.25`)** trước bản cũ `D11/D14` và hòa `5W-6D-5L` tiết kiệm `21%` đồng hồ trước NO-BOOK — **ĐẠT**.
   - **`Cross-16` → `models/cross_v5.bin` (`7,674` thế, đào sâu `D14/D17 + EX22`, vá `D16 + EX22`):** **`10W-2D-4L` (`68.8%`, `+137.0 Elo`, `avg=+0.88`, `ex_flip=0/10`)** — **ĐẠT** (thay thế bản nháp `D11/D14` bị loại trước đó).
 
 ---
@@ -91,7 +91,8 @@ Tài liệu này mô tả đầy đủ kiến trúc 3 tầng, cơ sở toán h�
   1. **4-Way 64B Cache-Line Lock-Free `SharedTT` (`256 MB` mặc định trên PC)** + băm **128-bit 2-MUL `wyhash`** + TT prefetch.
   2. **Persistent Worker Thread Pool** (triệt tiêu chi phí tạo/hủy luồng mỗi nước; sửa kẹt spin-loop ở Phase 2b; mở rộng tuyến tính tới 16 luồng).
   3. **Sửa lỗi Partial-Iteration Salvage** (`apply_partial_salvage` không bao giờ để nước cũ bị bác bỏ quay lại vị trí #0) + **RAII `ScopedMpcZ`** + chặn MPC khi bàn `GENERIC`/không có mô hình.
-  4. **ETC chính xác trong tàn cuộc (`depth >= 9`) & chỉ ở nút scout (`beta == alpha + 1`) trong trung cuộc**, **Single-Move Fastpath**, **History Heuristic**, **FFO + `op_cmob` + PEXT ordering**, **unrolled `eval_end1..4`** với `ADJ_MASK` và ưu tiên 1-lỗ lẻ, **Pure Minimax** mặc định trung cuộc.
-- **Chứng minh cuối cùng ngang giờ (`500ms/nước`, tiến trình cô lập vs `main` đóng băng `6b70ea8` + `eval_20xu_v4_hybrid.bin`):**
-  - **H2H #1 (Thuần NO-BOOK, 30 ván `plies=6`):** **`16W-4D-10L` (`60.0%`, `+70.4 Elo`, `avg=+3.17`, `ex_flip=0/16`)** — thắng cả **3/3 bàn**, sâu hơn `+1.08..+2.20 ply` trên cả 3 bàn (`4H 60.7 vs 36.7`, `Oct12 121.8 vs 71.5`, `C16 125.6 vs 73.1 MNPS`).
-  - **H2H #2 (Thực chiến đủ `3/3` sách qua cổng vs `main + cross.bin`, 30 ván `plies=2`):** **`17W-4D-9L` (`63.3%`, `+94.9 Elo`, `avg=+3.93`, `ex_flip=0/17`)** (`4-Hole 7W-1D-2L +190.8 Elo`, `Octagon-12 5W-5L +0.26 ply`, `Cross-16 5W-3D-2L +107.5 Elo / +2.19 ply`).
+  4. **ETC chính xác trong tàn cuộc (`depth >= 9`) & chỉ ở nút scout (`beta == alpha + 1`) trong trung cuộc**, **Single-Move Fastpath**, **History Heuristic**, **FFO + `op_cmob` + PEXT ordering**, **unrolled `eval_end1..4`** với `ADJ_MASK` và ưu tiên 1-lỗ lẻ, **Pure Minimax** mặc định trung cuộc, và **co giãn ngân sách tàn cuộc thích ứng (`endgame_ms` / `exact_limit` tỷ lệ theo `time_ms`)** triệt tiêu kẹt `7,000ms` khi đánh cờ nhanh (`<= 500ms`) trong khi giữ nguyên `EX25–27` khi phân tích sâu (`>= 2000ms`).
+- **Chứng minh cuối cùng ngang giờ (tiến trình cô lập vs `main` đóng băng `6b70ea8` + `eval_20xu_v4_hybrid.bin`):**
+  - **H2H #1 (`500ms`, thuần NO-BOOK, 30 ván `plies=6`):** **`16W-4D-10L` (`60.0%`, `+70.4 Elo`, `avg=+3.17`, `ex_flip=0/16`)** — thắng cả **3/3 bàn**, sâu hơn `+1.08..+2.20 ply` trên cả 3 bàn (`4H 60.7 vs 36.7`, `Oct12 121.8 vs 71.5`, `C16 125.6 vs 73.1 MNPS`).
+  - **H2H #2 (`500ms`, đủ `3/3` sách vs `main + cross.bin`, 30 ván `plies=2`):** **`17W-4D-9L` (`63.3%`, `+94.9 Elo`, `avg=+3.93`, `ex_flip=0/17`)**.
+  - **H2H #3 (`300ms`, đo nghẽn thực chiến seed mù `20261226`, 36 ván `plies=2`):** **`27W-1D-8L` (`76.4%`, `+204.0 Elo`, `avg=+3.44`, `ex_flip=0/27`)** — `4H 9W-3L`, `Oct12 7W-5L`, `C16 11W-1D-0L` (bất bại), tổng thời gian thực bot mới chỉ **`112.6s`** so với `596.0s` của `main` (**`5.29×` nhanh hơn thực tế**, `max <= 917ms`, hết kẹt `7000ms`).

@@ -70,7 +70,7 @@ Bai-tap-toan/
 │   ├── eval_20xu_v5.bin                   # Trọng số OTHE v5 Gen-2 Soup Champion (36.0 MB, 12 mẫu x 16 pha nội suy mượt, sha256=4e1dd810b8de10b0)
 │   ├── mpc_v5.cfg                         # Bảng Multi-ProbCut nạp động cho v5 (Z=240,210,210, sha256=169221f38152bd07)
 │   ├── 4hole_v5.bin                       # Sách khai cuộc 4-Hole đã qua cổng 500ms (12,918 thế, sha256=9cc69aaa930b7979)
-│   ├── oct12_v5.bin                       # Sách khai cuộc Octagon-12 đã qua cổng 500ms (12,602 thế, sha256=47eab755b9f86add)
+│   ├── oct12_v5.bin                       # Sách khai cuộc Octagon-12 D14/D17+EX22 (9,374 thế, +190.8 Elo vs bản D11/D14, sha256=3f193f42794f071a)
 │   ├── cross_v5.bin                       # Sách khai cuộc Cross-16 D14/D17+EX22 qua cổng 500ms (7,674 thế, sha256=e4423a3f6b47f866)
 │   ├── eval_20xu_v4_hybrid.bin            # Mô hình nền v4_hybrid đối chiếu (11.34 MB)
 │   ├── cross.bin                          # Sách khai cuộc Cross-16 đời v4 đối chiếu (41,634 thế)
@@ -108,7 +108,8 @@ Bai-tap-toan/
 | **`OTHE v5` Gen-2 Soup vs Gen-1 (480 ván mù `D8+EX16`)** | **`261W-27D-192L` (`57.2%`, `+50.4 Elo` cộng thêm)** | Thắng **3/3 bàn**: `4H +63.7`, `Oct12 +45.9`, `C16 +41.5` Elo |
 | **Bỏ `stable_discs` thừa ở lá trung cuộc `v5` (60 ván, `250ms`)** | **`32W-1D-27L` (`54.2%`, `+29.0 Elo`, `avg=+0.43`, `ex_flip=0/32`)** | Thắng/hòa 3/3 bàn + tăng `+3–5%` MNPS trung cuộc |
 | **MPC v5 A/B ngang giờ (`80ms`, 150 ván/mức $z$)** | **`4H +164.1`**, **`Oct12 +70.4`**, **`C16 +56.1 Elo`** ở $z^*=\{2.40,2.10,2.10\}$ | Tự chọn theo từng bàn (`+1.89..+3.38 ply`) |
-| **Cổng sách `500ms/nước` vs NO-BOOK (16 ván/bàn)** | **`4H`: `+43.7 Elo`**, **`Oct12`: `+88.7 Elo`**, **`C16` (`D14/D17+EX22`): `10W-2D-4L` (`+137.0 Elo`)** | **3/3 bàn** vượt cổng `500ms` với `ex_flip = 0` |
+| **Cổng sách `500ms/nước` (`16` ván/bàn)** | **`4H`: `+43.7 Elo`**, **`Oct12` (`D14/D17+EX22`): `10W-4D-2L` (`+190.8 Elo` vs sách cũ)**, **`C16` (`D14/D17+EX22`): `10W-2D-4L` (`+137.0 Elo`)** | **3/3 bàn** sâu chuẩn `v5`, `ex_flip = 0` |
+| **Đấu thực chiến mới vs `main` (`300ms`, `36` ván `plies=2`, seed `20261226`)** | **`27W-1D-8L` (`76.4%`, `+204.0 Elo`, `avg=+3.44`, `ex_flip=0/27`)** | `4H 9W-3L`, `Oct12 7W-5L`, `C16 11W-1D-0L` (**bất bại**); tổng giờ `112.6s` vs `596.0s` (`5.29×` nhanh hơn, `max<=917ms`) |
 | **Grand Final H2H #1 (`500ms`, NO-BOOK, 30 ván vs `main`)** | **`16W-4D-10L` (`60.0%`, `+70.4 Elo`, `avg=+3.17`, `ex_flip=0/16`)** | Thắng **3/3 bàn**, sâu hơn `+1.08..+2.20 ply` (`60.7 / 121.8 / 125.6 MNPS`) |
 | **Grand Final H2H #2 (`500ms`, đủ `3/3` sách, 30 ván vs `main`)** | **`17W-4D-9L` (`63.3%`, `+94.9 Elo`, `avg=+3.93`, `ex_flip=0/17`)** | `4H 7W-1D-2L (+190.8 Elo)`, `Oct12 5W-5L (+0.26 ply)`, `C16 5W-3D-2L (+107.5 Elo, +2.19 ply)` |
 

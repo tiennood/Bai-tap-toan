@@ -86,5 +86,33 @@
     },
     "shipped": true,
     "path": "models/cross_v5.bin"
+  },
+  {
+    "timestamp": "2026-12-26 14:05:03",
+    "stage": "book_oct12_d14_d17_ex22",
+    "gate_vs_old_oct12_500ms": {
+      "games": 16,
+      "sec": 163.9,
+      "W": 10,
+      "D": 4,
+      "L": 2,
+      "pct": 75.0,
+      "elo": 190.8,
+      "avg_disc": 3.25,
+      "ex_flip_A": 0
+    },
+    "gate_vs_nobook_500ms": {
+      "games": 16,
+      "sec": 208.8,
+      "W": 5,
+      "D": 6,
+      "L": 5,
+      "pct": 50.0,
+      "elo": 0.0,
+      "avg_disc": -0.12,
+      "ex_flip_A": 0
+    },
+    "shipped": true,
+    "path": "models/oct12_v5.bin"
   }
 ]

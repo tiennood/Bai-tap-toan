@@ -2835,21 +2835,34 @@ public:
             static_cast<size_t>(ct.effective_search_threads()),
             pool_threads_.size() + 1);
 
-        int exact_limit = (topo.kind == BoardKind::CROSS_16) ? 27
-                          : (topo.kind == BoardKind::OCTAGON_12 ? 26 : 25);
+        // Scale exact endgame horizon & budget proportionally to time_ms:
+        // prevents 7,000ms exact/WDL stalls in fast games (<= 500ms/move) while keeping full
+        // EX25..27 depth in deep/analysis mode (time_ms >= 2000ms).
+        int base_exact = (topo.kind == BoardKind::CROSS_16) ? 27
+                         : (topo.kind == BoardKind::OCTAGON_12 ? 26 : 25);
+        int exact_limit = (time_ms >= 2000) ? base_exact
+                          : ((time_ms >= 700) ? std::min(base_exact, 24 + (topo.kind == BoardKind::CROSS_16 ? 1 : 0))
+                                              : (22 + (topo.kind == BoardKind::CROSS_16 ? 1 : 0) + (time_ms >= 400 ? 1 : 0)));
         if (g_fast_exact_cap > 0) exact_limit = std::min(exact_limit, g_fast_exact_cap);
 
-        int endgame_ms = (!full_window && empties >= 19 && empties <= exact_limit)
-                             ? std::max(time_ms, 7000)
-                             : ((!full_window && empties >= 16 && empties <= 18) ? std::max(time_ms, 3800) : time_ms);
+        int endgame_ms = time_ms;
+        if (!full_window && empties <= exact_limit) {
+            if (time_ms >= 2000) {
+                endgame_ms = (empties >= 19) ? std::max(time_ms, 7000)
+                                             : ((empties >= 16) ? std::max(time_ms, 3800) : time_ms);
+            } else if (empties >= 16) {
+                int mult = (empties >= 19) ? 3 : 2;
+                endgame_ms = std::min(7000, std::max(time_ms, time_ms * mult));
+            }
+        }
         int warmup_ms = (empties <= 14)
                             ? 0
                             : (empties <= 18
-                                   ? std::min(180, std::max(80, endgame_ms * 8 / 100))
+                                   ? std::min(180, std::max(60, endgame_ms * 8 / 100))
                                    : (empties <= 21
-                                          ? std::min(time_ms, std::max(250, endgame_ms * 10 / 100))
+                                          ? std::min(time_ms, std::max(100, endgame_ms * 12 / 100))
                                           : (empties <= exact_limit
-                                                 ? std::min(time_ms, std::max(800, endgame_ms * 18 / 100))
+                                                 ? std::min(time_ms, std::max(120, endgame_ms * 18 / 100))
                                                  : time_ms)));
 
         // Phase 1: Midgame Search (Persistent Thread Pool Lazy SMP!)
