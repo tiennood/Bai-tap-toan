@@ -2652,6 +2652,12 @@ public:
             ponder_workers_.emplace_back(&shared_tt_);
         }
         init_pool(static_cast<size_t>(cpu_topo().effective_search_threads()));
+        if (const char* env_sh = std::getenv("OTHELLO_SHARP")) {
+            enable_midgame_trap_ = (std::atoi(env_sh) != 0);
+        }
+        if (const char* env_ct = std::getenv("OTHELLO_CONTEMPT")) {
+            contempt_discs_ = std::clamp(static_cast<float>(std::atof(env_ct)), 0.0f, 2.0f);
+        }
     }
     ~ParallelSolver() {
         stop_ponder();
@@ -2661,6 +2667,8 @@ public:
     void set_mpc_z(int z_x100) { mpc_z_override_ = z_x100; }
     void set_midgame_trap(bool enabled) { enable_midgame_trap_ = enabled; }
     bool midgame_trap_enabled() const { return enable_midgame_trap_; }
+    void set_contempt(float discs) { contempt_discs_ = std::clamp(discs, 0.0f, 2.0f); }
+    float contempt() const { return contempt_discs_; }
     void clear_tt() { shared_tt_.clear(); }
 
     void stop_ponder() {
@@ -2867,7 +2875,12 @@ public:
 
         // Phase 1: Midgame Search (Persistent Thread Pool Lazy SMP!)
         if (warmup_ms > 0) {
-            auto phase1_deadline = t0 + std::chrono::milliseconds(warmup_ms);
+            // When sharp/anti-draw mode is active on midgame moves, reserve <= 10% (max 30ms) INSIDE
+            // warmup_ms for fast MPC-enabled sibling unlock -> ZERO clock overshoot!
+            int p1_ms = (enable_midgame_trap_ && !full_window && empties > exact_limit && warmup_ms >= 100)
+                            ? (warmup_ms - std::min(30, warmup_ms / 10))
+                            : warmup_ms;
+            auto phase1_deadline = t0 + std::chrono::milliseconds(p1_ms);
             int max_d = (empties <= 18)
                             ? std::clamp<int>(empties - 4, 4, 12)
                             : ((empties <= 21)
@@ -3086,21 +3099,19 @@ public:
                 }
             }
 
-            // Optional Midgame Horizon-Trap Candidate Unlock (OFF by default for Pure Minimax PC strength!)
-            if (enable_midgame_trap_ && !full_window && completed.size() >= 2 && !completed[0].is_bound && completed[0].depth >= 6) {
-                float eps_mid = (topo.kind == BoardKind::FOUR_HOLE || topo.kind == BoardKind::OCTAGON_12) ? 0.55f : 0.20f;
+            // Fast Budget-Respecting Midgame Sharp/Anti-Draw Sibling Unlock (MPC=ON, strictly inside time_ms!)
+            // Only fires in drawish/tense positions (-6.0..+2.5 discs) — never risks a clear win!
+            if (enable_midgame_trap_ && !full_window && empties > exact_limit &&
+                completed.size() >= 2 && !completed[0].is_bound && completed[0].depth >= 6 &&
+                completed[0].score < 2.5f && completed[0].score > -6.0f) {
+                float eps_mid = (std::fabs(completed[0].score) <= 0.65f) ? 0.55f : 0.35f;
                 int32_t margin_raw = std::max<int32_t>(2, static_cast<int32_t>(std::round(eps_mid * 14.0f)));
                 int32_t best_raw_est = static_cast<int32_t>(std::round(completed[0].score * 14.0f));
-                if (std::fabs(completed[0].score) < 40.0f) {
+                auto trap_dl = t0 + std::chrono::milliseconds(time_ms);
+                if (Clock::now() < trap_dl) {
                     int8_t d_done = completed[0].depth;
-                    int trap_budget_ms = (empties <= exact_limit)
-                                             ? std::min(80, std::max(40, warmup_ms / 20))
-                                             : std::min(180, std::max(60, warmup_ms / 14));
-                    auto trap_dl = std::min(
-                        Clock::now() + std::chrono::milliseconds(trap_budget_ms),
-                        t0 + std::chrono::milliseconds(time_ms + 180));
                     std::vector<size_t> to_probe;
-                    size_t check_n = std::min<size_t>(5, completed.size());
+                    size_t check_n = std::min<size_t>(4, completed.size());
                     for (size_t i = 1; i < check_n; ++i) {
                         if (completed[i].is_bound) to_probe.push_back(i);
                     }
@@ -3134,12 +3145,13 @@ public:
                                 uint64_t fl = compute_flips_bb(me, opp, sq);
                                 uint64_t nme = me | (1ULL << sq) | fl;
                                 uint64_t nopp = opp ^ fl;
+                                // MPC=ON keeps sibling unlock blazing fast inside remaining budget!
                                 int32_t opp_pr = wt.negamax_impl(nopp, nme, static_cast<int8_t>(d_done - 1),
-                                                                 -thresh, -thresh + 1, false, topo, pe, tr_ab, false, true, static_cast<int>(tid));
+                                                                 -thresh, -thresh + 1, false, topo, pe, tr_ab, true, true, static_cast<int>(tid));
                                 if (wt.aborted) break;
                                 if (-opp_pr >= thresh) {
                                     int32_t raw = -wt.negamax_impl(nopp, nme, static_cast<int8_t>(d_done - 1),
-                                                                   -INF, -thresh + 1, false, topo, pe, tr_ab, false, true, static_cast<int>(tid));
+                                                                   -INF, -thresh + 1, false, topo, pe, tr_ab, true, true, static_cast<int>(tid));
                                     if (wt.aborted) break;
                                     completed[idx].score = raw_to_discs(raw);
                                     completed[idx].depth = d_done;
@@ -3401,7 +3413,7 @@ public:
                                   if (a.is_bound != c.is_bound) return !a.is_bound;
                                   return a.score > c.score;
                               });
-                    apply_trap_tiebreak(exact_res, me, opp, topo, true, &workers_[0], empties);
+                    apply_trap_tiebreak(exact_res, me, opp, topo, true, &workers_[0], empties, 0.0f);
                     if (out_nodes) *out_nodes = total_nodes.load(std::memory_order_relaxed);
                     return exact_res;
                 }
@@ -3430,8 +3442,8 @@ public:
             std::sort(completed.begin(), completed.end(),
                       [](const MoveEval& a, const MoveEval& c) { return a.score > c.score; });
         }
-        if (enable_midgame_trap_) {
-            apply_trap_tiebreak(completed, me, opp, topo, false, &workers_[0], empties);
+        if (enable_midgame_trap_ || contempt_discs_ > 0.0f) {
+            apply_trap_tiebreak(completed, me, opp, topo, false, &workers_[0], empties, contempt_discs_);
         }
         if (out_nodes) *out_nodes = total_nodes.load(std::memory_order_relaxed);
         return completed;
@@ -3544,14 +3556,70 @@ public:
         return std::clamp(poison, -6.0f, 24.0f);
     }
 
+    // Exact Swindle Scorer (for exact draws/losses where multiple moves tie on exact minimax score):
+    // Counts how many opponent replies hold best_sc vs blunder into a WIN for us -> picks maximum-trap swindle!
+    // 100% zero risk: only compares moves already proven equal on exact minimax score!
+    static float eval_exact_swindle(Worker& w, uint64_t me, uint64_t opp, uint8_t sq,
+                                    int32_t best_ex_sc, int emp_after, const Topology& topo, Clock::time_point dl) {
+        uint64_t fl = compute_flips_bb(me, opp, sq);
+        uint64_t nme = me | (1ULL << sq) | fl;
+        uint64_t nopp = opp ^ fl;
+        uint64_t olm = legal_moves_bb(nopp, nme, topo.blocked);
+        if (!olm) return legal_moves_bb(nme, nopp, topo.blocked) ? 120.0f : 0.0f;
+        int no = popcnt64(olm);
+        if (no == 1) return -20.0f; // forced reply gives opponent zero chance to blunder!
+
+        w.deadline = dl;
+        w.aborted = false;
+        std::atomic<bool> ab{false};
+        const TrainedBoardEval* pe = resolve_pat_eval(topo.blocked);
+        bool use_ex = (emp_after <= 18);
+        int probe_d = use_ex ? (emp_after - 1) : std::min(5, std::max(1, emp_after - 2));
+
+        int win_traps = 0, hold_replies = 0, checked = 0;
+        int32_t best_o1 = -INF;
+        float bait_my_sc = static_cast<float>(best_ex_sc);
+        for (uint64_t m = olm; m && Clock::now() < dl; m &= m - 1) {
+            uint8_t osq = static_cast<uint8_t>(ctz64(m));
+            uint64_t ofl = compute_flips_bb(nopp, nme, osq);
+            uint64_t o2 = nopp | (1ULL << osq) | ofl;
+            uint64_t m2 = nme ^ ofl;
+            int32_t s1 = -evaluate_pos_with_pe(m2, o2, topo, pe);
+            w.aborted = false;
+            int32_t my_sc;
+            if (use_ex) {
+                // Probe whether this reply lets us win (>= 1) or hold > best_ex_sc
+                my_sc = w.negamax_impl(m2, o2, static_cast<int8_t>(probe_d),
+                                       best_ex_sc, std::max(best_ex_sc + 1, 1), true, topo, pe, ab, false, true, 0);
+            } else {
+                int32_t raw = w.negamax_impl(m2, o2, static_cast<int8_t>(probe_d),
+                                             -INF, INF, false, topo, pe, ab, false, true, 0);
+                my_sc = static_cast<int32_t>(std::round(raw_to_discs(raw)));
+            }
+            if (w.aborted) break;
+            ++checked;
+            if (my_sc >= 1) ++win_traps;
+            if (my_sc <= best_ex_sc) ++hold_replies;
+            if (s1 > best_o1) {
+                best_o1 = s1;
+                bait_my_sc = static_cast<float>(my_sc);
+            }
+        }
+        if (checked == 0) return eval_trap_poison(me, opp, sq, topo);
+        float win_ratio = static_cast<float>(win_traps) / static_cast<float>(checked);
+        float bait_gain = std::clamp(bait_my_sc - static_cast<float>(best_ex_sc), 0.0f, 20.0f);
+        return 100.0f * win_ratio - 22.0f * static_cast<float>(hold_replies) + 2.5f * bait_gain;
+    }
+
     static void apply_trap_tiebreak(std::vector<MoveEval>& ranked, uint64_t me, uint64_t opp,
                                     const Topology& topo, bool exact_only,
-                                    Worker* w = nullptr, int empties = 30) {
+                                    Worker* w = nullptr, int empties = 30, float contempt_discs = 0.0f) {
         if (ranked.size() < 2 || ranked[0].is_bound) return;
         float best_sc = ranked[0].score;
+        if (!exact_only && (best_sc >= 2.5f || best_sc <= -6.0f)) return; // never distort clear wins/losses!
         float eps = exact_only
                         ? 1e-4f
-                        : ((topo.kind == BoardKind::FOUR_HOLE || topo.kind == BoardKind::OCTAGON_12) ? 0.55f : 0.20f);
+                        : ((std::fabs(best_sc) <= 0.65f) ? 0.55f : 0.35f);
         size_t band = 1;
         while (band < ranked.size() && !ranked[band].is_bound && (best_sc - ranked[band].score) <= eps) {
             if (exact_only) {
@@ -3562,16 +3630,28 @@ public:
         }
         if (band < 2) return;
 
-        auto dl = Clock::now() + std::chrono::milliseconds(60);
+        auto dl = Clock::now() + std::chrono::milliseconds(exact_only ? 25 : 8);
         int refute_d = std::clamp<int>(ranked[0].depth - 2, 4, 7);
         std::vector<std::pair<float, MoveEval>> scored;
         scored.reserve(band);
         for (size_t i = 0; i < band; ++i) {
-            float p = (w != nullptr && Clock::now() < dl)
-                          ? eval_horizon_trap(*w, me, opp, ranked[i].sq, ranked[i].score,
-                                              exact_only, empties - 1, refute_d, topo, dl)
-                          : eval_trap_poison(me, opp, ranked[i].sq, topo);
-            float key = exact_only ? p : (ranked[i].score + 0.12f * p);
+            float key;
+            if (exact_only) {
+                if (best_sc <= 0.0f && w != nullptr && Clock::now() < dl) {
+                    key = eval_exact_swindle(*w, me, opp, ranked[i].sq,
+                                             static_cast<int32_t>(std::round(best_sc)), empties - 1, topo, dl);
+                } else {
+                    key = (w != nullptr && Clock::now() < dl)
+                              ? eval_horizon_trap(*w, me, opp, ranked[i].sq, ranked[i].score,
+                                                  true, empties - 1, refute_d, topo, dl)
+                              : eval_trap_poison(me, opp, ranked[i].sq, topo);
+                }
+            } else {
+                // Fast (<0.3ms) tactical trap-gap + anti-draw contempt penalty (zero clock overrun!)
+                float p = eval_trap_poison(me, opp, ranked[i].sq, topo);
+                float draw_pen = (contempt_discs > 0.0f && std::fabs(ranked[i].score) <= 0.35f) ? -contempt_discs : 0.0f;
+                key = ranked[i].score + 0.06f * p + draw_pen;
+            }
             scored.push_back({key, ranked[i]});
         }
         std::stable_sort(scored.begin(), scored.end(),
@@ -3674,6 +3754,7 @@ private:
 
     int mpc_z_override_ = -1;
     bool enable_midgame_trap_ = false;
+    float contempt_discs_ = 0.0f;
     uint64_t last_blocked_ = UINT64_MAX;
 };
 

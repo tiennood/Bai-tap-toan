@@ -8,6 +8,7 @@ tracks exact endgame flips (ex_flip), average midgame depth, MNPS, and Elo (+/- 
 
 import argparse
 import math
+import os
 import random
 import subprocess
 import sys
@@ -91,7 +92,10 @@ def gen_openings(blk: int, n_pairs: int, plies: int, seed: int):
     return ops
 
 class WorkerProc:
-    def __init__(self, exe: str, eval_path: str, book_path: str):
+    def __init__(self, exe: str, eval_path: str, book_path: str, threads: int = 0, sharp: bool = False, contempt: float = 0.35):
+        env = os.environ.copy()
+        if threads > 0:
+            env["OTHELLO_THREADS"] = str(threads)
         self.proc = subprocess.Popen(
             [exe],
             stdin=subprocess.PIPE,
@@ -99,12 +103,18 @@ class WorkerProc:
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
+            env=env,
         )
         self.send(f"INIT {eval_path} {book_path}")
         line = self.recv()
         if not line.startswith("READY"):
             raise RuntimeError(f"Worker {exe} init failed: {line!r}")
         self.banner = line
+        if sharp:
+            self.send(f"SET_SHARP 1 {contempt:.3f}")
+            r = self.recv()
+            if r != "OK":
+                raise RuntimeError(f"SET_SHARP failed: {r!r}")
 
     def send(self, msg: str):
         assert self.proc.stdin is not None
@@ -163,6 +173,23 @@ def elo_and_ci(w: int, d: int, l: int):
     elo_hi = -400.0 * math.log10(1.0 / p_hi - 1.0)
     return elo, 0.5 * (elo_hi - elo_lo)
 
+def sprt_llr(w: int, d: int, l: int, elo0: float, elo1: float) -> float:
+    """Standard Wald Trinomial SPRT Log-Likelihood Ratio (Fishtest / Cutechess formula)."""
+    n = w + d + l
+    if n == 0 or (w == 0 and l == 0):
+        return 0.0
+    p_w = max(1e-6, w / n)
+    p_d = max(1e-6, d / n)
+    p_l = max(1e-6, l / n)
+    # Match empirical score variance to logistic expected score at elo0 vs elo1
+    s = p_w + 0.5 * p_d
+    var = p_w * (1.0 - s) ** 2 + p_d * (0.5 - s) ** 2 + p_l * (0.0 - s) ** 2
+    if var < 1e-6:
+        return 0.0
+    s0 = 1.0 / (1.0 + 10.0 ** (-elo0 / 400.0))
+    s1 = 1.0 / (1.0 + 10.0 ** (-elo1 / 400.0))
+    return n * (s1 - s0) * (2.0 * s - s0 - s1) / (2.0 * var)
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--engA", required=True, help="Candidate worker exe")
@@ -177,13 +204,25 @@ def main():
     ap.add_argument("--time-ms", type=int, default=500)
     ap.add_argument("--seed", type=int, default=20261225)
     ap.add_argument("--use-book", action="store_true")
+    ap.add_argument("--threads", type=int, default=0, help="Cap CPU threads per worker for cool laptop runs (0=auto)")
+    ap.add_argument("--sharpA", action="store_true", help="Enable Sharp Anti-Draw Contempt + Root Trap-Gap on A")
+    ap.add_argument("--sharpB", action="store_true", help="Enable Sharp Anti-Draw Contempt + Root Trap-Gap on B")
+    ap.add_argument("--contemptA", type=float, default=0.35)
+    ap.add_argument("--contemptB", type=float, default=0.35)
+    ap.add_argument("--sprt", default="", help="Optional SPRT bounds 'elo0,elo1' (e.g. '0,40') for early stopping")
     args = ap.parse_args()
 
-    wA = WorkerProc(args.engA, args.evalA, args.bookA)
-    wB = WorkerProc(args.engB, args.evalB, args.bookB)
-    print(f"Engine A: {args.engA} | {wA.banner}")
-    print(f"Engine B: {args.engB} | {wB.banner}")
-    print(f"Time={args.time_ms}ms/move | Pairs/board={args.pairs} ({args.pairs*2} games/board) | Plies={args.plies} | Seed={args.seed}")
+    sprt_bounds = None
+    if args.sprt:
+        parts = [float(x.strip()) for x in args.sprt.split(",")]
+        if len(parts) == 2 and parts[1] > parts[0]:
+            sprt_bounds = (parts[0], parts[1], -2.9444, 2.9444) # alpha=beta=0.05
+
+    wA = WorkerProc(args.engA, args.evalA, args.bookA, args.threads, args.sharpA, args.contemptA)
+    wB = WorkerProc(args.engB, args.evalB, args.bookB, args.threads, args.sharpB, args.contemptB)
+    print(f"Engine A: {args.engA} | {wA.banner} | sharp={int(args.sharpA)}({args.contemptA:.2f})")
+    print(f"Engine B: {args.engB} | {wB.banner} | sharp={int(args.sharpB)}({args.contemptB:.2f})")
+    print(f"Time={args.time_ms}ms/move | Pairs/board={args.pairs} ({args.pairs*2} games/board) | Plies={args.plies} | Seed={args.seed} | Threads={args.threads or 'auto'} | SPRT={args.sprt or 'OFF'}")
     sys.stdout.flush()
 
     totW = totD = totL = 0
@@ -191,9 +230,80 @@ def main():
     totExTotA = totExFlipA = 0
     totExTotB = totExFlipB = 0
     t_start = time.time()
+    sprt_stopped = False
 
     try:
-        for bi, bkey in enumerate(args.boards.split(",")):
+        board_keys = [k.strip() for k in args.boards.split(",")]
+        # Interleave rounds across boards when SPRT is active so early stopping balances all 3 boards!
+        if sprt_bounds:
+            ops_by_b = {bk: gen_openings(BOARDS[bk][1], args.pairs, args.plies, args.seed + bi * 1009)
+                        for bi, bk in enumerate(board_keys)}
+            b_stats = {bk: [0, 0, 0, 0] for bk in board_keys} # W, D, L, disc
+            for pi in range(args.pairs):
+                for bk in board_keys:
+                    bname, blk = BOARDS[bk]
+                    b0, w0, side0 = ops_by_b[bk][pi]
+                    for color_idx in range(2):
+                        a_side = 1 if color_idx == 0 else -1
+                        wA.clear(); wB.clear()
+                        b, w, side = b0, w0, side0
+                        a_saw_win = b_saw_win = False
+                        while True:
+                            lb = legal_moves(b, w, blk)
+                            lw = legal_moves(w, b, blk)
+                            if lb == 0 and lw == 0: break
+                            leg = lb if side == 1 else lw
+                            if leg == 0: side = -side; continue
+                            a_turn = (side == a_side)
+                            eng = wA if a_turn else wB
+                            sq, dep, is_ex, is_wdl, sc, nodes, ms, is_bk = eng.go(b, w, blk, side, args.time_ms, 1, 1 if args.use_book else 0)
+                            if sq < 0 or sq >= 64 or not ((leg >> sq) & 1):
+                                raise RuntimeError(f"ILLEGAL MOVE sq={sq} by {'A' if a_turn else 'B'}!")
+                            if a_turn and is_ex and sc > 0.5: a_saw_win = True
+                            if not a_turn and is_ex and sc > 0.5: b_saw_win = True
+                            me, op = (b, w) if side == 1 else (w, b)
+                            fl = compute_flips(me, op, sq)
+                            if side == 1: b |= (1 << sq) | fl; w ^= fl
+                            else: w |= (1 << sq) | fl; b ^= fl
+                            side = -side
+                        diff = b.bit_count() - w.bit_count()
+                        if a_side == -1: diff = -diff
+                        if diff > 0: totW += 1; b_stats[bk][0] += 1
+                        elif diff < 0: totL += 1; b_stats[bk][2] += 1
+                        else: totD += 1; b_stats[bk][1] += 1
+                        totDisc += diff; b_stats[bk][3] += diff
+                        if a_saw_win:
+                            totExTotA += 1
+                            if diff <= 0: totExFlipA += 1
+                        if b_saw_win:
+                            totExTotB += 1
+                            if diff >= 0: totExFlipB += 1
+                totN = totW + totD + totL
+                llr = sprt_llr(totW, totD, totL, sprt_bounds[0], sprt_bounds[1])
+                elo_now, _ = elo_and_ci(totW, totD, totL)
+                print(
+                    f"  [SPRT round {pi+1}/{args.pairs} | {totN:3d}g] {totW}W-{totD}D-{totL}L "
+                    f"(W={100*totW/totN:.1f}% D={100*totD/totN:.1f}%, {elo_now:+.1f} Elo, avg={totDisc/totN:+.2f}) "
+                    f"| LLR={llr:+.2f} [{sprt_bounds[2]:.2f}, {sprt_bounds[3]:.2f}]"
+                )
+                sys.stdout.flush()
+                if llr >= sprt_bounds[3]:
+                    print(f"  >>> SPRT H1 ACCEPTED (LLR={llr:+.2f} >= +{sprt_bounds[3]:.2f}) — early stop!", flush=True)
+                    sprt_stopped = True
+                    break
+                if llr <= sprt_bounds[2]:
+                    print(f"  >>> SPRT H0 REJECTED (LLR={llr:+.2f} <= {sprt_bounds[2]:.2f}) — early stop!", flush=True)
+                    sprt_stopped = True
+                    break
+            for bk in board_keys:
+                w, d, l, ds = b_stats[bk]
+                ng = w + d + l
+                if ng:
+                    elo, ci = elo_and_ci(w, d, l)
+                    print(f"  {BOARDS[bk][0]:<11} | {w:2d}W-{d:2d}D-{l:2d}L (W={100*w/ng:4.1f}% D={100*d/ng:4.1f}%, {elo:+6.1f} Elo) avg={ds/ng:+5.2f}")
+            board_keys = [] # skip sequential loop below
+
+        for bi, bkey in enumerate(board_keys):
             bname, blk = BOARDS[bkey.strip()]
             ops = gen_openings(blk, args.pairs, args.plies, args.seed + bi * 1009)
             W = D = L = 0

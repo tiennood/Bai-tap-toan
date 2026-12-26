@@ -124,10 +124,17 @@ make bench
 make bench-deep
 
 # 2. Chạy CLI giải thế cờ hoặc tự đấu (tự nạp models/eval_20xu_v5.bin + models/mpc_v5.cfg)
+#    Tuỳ chọn mát CPU & ép thắng (chống hòa): OTHELLO_THREADS=8 OTHELLO_SHARP=1 OTHELLO_CONTEMPT=0.35
 ./bin/othello_cli perft cross16 6
 ./bin/othello_cli solve 4hole 1000 models/eval_20xu_v5.bin models/4hole_v5.bin,models/oct12_v5.bin,models/cross_v5.bin
 ./bin/othello_cli selfplay cross16 500 models/eval_20xu_v5.bin models/4hole_v5.bin,models/oct12_v5.bin,models/cross_v5.bin
 
-# 3. Chạy vòng lặp tiến hóa liên tục CPU <-> GPU + tự hiệu chuẩn MPC + đào/gate sách 3 bàn
+# 3. Đấu trường A/B mát CPU (--threads 8) có SPRT dừng sớm & chế độ Sharp chống hòa
+python3 pipeline/07_ab_arena.py --engA bin/h2h_worker --engB bin/baseline/h2h_worker_main \
+  --evalA models/eval_20xu_v5.bin --evalB models/eval_20xu_v4_hybrid.bin \
+  --bookA models/4hole_v5.bin,models/oct12_v5.bin,models/cross_v5.bin --bookB models/cross.bin \
+  --pairs 10 --plies 2 --time-ms 250 --threads 8 --sharpA --contemptA 0.35 --use-book --sprt 0,120
+
+# 4. Chạy vòng lặp tiến hóa liên tục CPU <-> GPU + tự hiệu chuẩn MPC + đào/gate sách 3 bàn
 python3 pipeline/run_pipeline.py --generations 1 --games 24000 --gen-depth 7 --exact-at 16 --books
 ```

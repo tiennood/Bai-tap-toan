@@ -53,6 +53,17 @@ int main() {
                         nb, books.size(),
                         cpu_topo().effective_search_threads(),
                         (cpu_topo().shared_tt_buckets * sizeof(TTBucket)) >> 20);
+        } else if (cmd == "SET_SHARP") {
+            int on = 0;
+            float cont = 0.35f;
+            iss >> on;
+            if (!(iss >> cont)) cont = on ? 0.35f : 0.0f;
+#ifndef USE_BASELINE_HEADER
+            if (!solver) solver = std::make_unique<ParallelSolver>();
+            solver->set_midgame_trap(on != 0);
+            solver->set_contempt(on ? cont : 0.0f);
+#endif
+            std::printf("OK\n");
         } else if (cmd == "CLEAR") {
 #ifdef USE_BASELINE_HEADER
             solver = std::make_unique<ParallelSolver>();
