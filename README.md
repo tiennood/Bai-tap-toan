@@ -142,3 +142,25 @@ python3 pipeline/07_ab_arena.py --engA bin/h2h_worker --engB bin/baseline/h2h_wo
 # 4. Chạy vòng lặp tiến hóa liên tục CPU <-> GPU + tự hiệu chuẩn MPC + đào/gate sách 3 bàn
 python3 pipeline/run_pipeline.py --generations 1 --games 24000 --gen-depth 7 --exact-at 16 --books
 ```
+
+---
+
+## 6. Đánh giá thẳng thắn: Điểm mạnh, Điểm yếu & Hạn chế
+
+### Điểm mạnh
+- **Tốc độ sát trần phần cứng CPU & GPU:** Bitboard 64-bit AVX2/NEON + BMI2 `_pext_u64` + bảng `OTHE v5` Stabilizer-Folded `i8/i16` nằm gọn L2 (`768 KB/pha`) đạt **`75.95 MNPS` (8T mát CPU)** / **`94.48 MNPS` (16T)**; tàn cuộc exact đạt **`135–175 MNPS`** nhờ `negamax_end_fast` (`depth <= 6`) + **Full-Segment Exact Stability**. Tầng GPU OpenCL (`0` SDK) tự đấu `847–1,283` ván/giây, huấn luyện Joint 16-Phase AdamW `~16s`, Loss-Killer `0.53s`, quét Linear Model Soup `3,072` ván trong `2.87s`.
+- **Chính xác tuyệt đối ở tàn cuộc (`ex_flip == 0`):** `0/1,000,000` sai lệch SIMD & PEXT, `0/100,000` Full-Segment Stability, `0/90` EX12..16, `0/18` WDL18..20, **`ex_flip = 0`** xuyên suốt mọi giải đấu; có **Exact Swindle** tìm nước gây khó khi buộc hòa/thua.
+- **Vượt trội thực chiến & kỷ luật thời gian:** Áp đảo `main` cũ (`6b70ea8`) **`+142.6 Elo`** (`22W-6D-8L`, `SPRT[0,150] H1 ACCEPTED`, thắng sạch **3/3 bàn**) ở `250ms 8T` và **`+204.0 Elo`** (`5.29×` nhanh hơn đồng hồ thực, triệt tiêu kẹt `7000ms`) ở `300ms`. Có chế độ **Sharp Anti-Draw (`--sharpA 0.35`)** chống hòa và giới hạn **`OTHELLO_THREADS=8`** giữ laptop mát.
+- **Kỷ luật cổng ngang giờ:** Mọi thành phần (`OTHE v5`, `MPC`, `3/3` sách, `Search v6`) đều phải thắng tiến trình cô lập ngang giờ; loại bỏ thẳng tay các tính năng thua/hòa đồng hồ thực (7 biến thể Residual NNUE, `d=3→0` ProbCut).
+
+### Điểm yếu
+- **Biên lợi ích giảm dần trên bàn nhỏ (`Octagon-12`, `Cross-16`):** Ở `250–500ms`, bot đã đạt `D17–D21` trung cuộc và giải exact từ `EX20–EX23` (chỉ cách tối ưu `~0.2–0.5` quân), nên chênh lệch giữa `Search v6` và `v5` hẹp (`+11.6 Elo`, `avg=+0.50` trên 60 ván) và dễ phát sinh hòa ở khai cuộc đối xứng nếu tắt `--sharpA`.
+- **Trần tuyến tính của N-Tuple & đánh đổi tốc độ NNUE:** `OTHE v5` là tổ hợp tuyến tính theo 12 mẫu cục bộ nên không trực tiếp biểu diễn tương tác phi tuyến xa toàn bàn. Tuy nhiên 7 biến thể Residual NNUE trên GPU (`OTN6 v1..v6`, `OTN7`, `OTN7-Lite`) dù tăng `+13..18 Elo` ở độ sâu cố định `D7` (và `+53.1 Elo` ở `D1`) vẫn bị mất `-0.48..-0.72 ply` khiến đấu ngang giờ 190 ván chỉ hòa **`+1.8 Elo`** (`87W-17D-86L`). Muốn bứt phá tiếp cần mạng phi tuyến lượng tử hóa sâu (INT8 AVX-512/VNNI hoặc GPU-batched MCTS) kèm hàng chục triệu mẫu `D10+`.
+- **Độ phủ sách khai cuộc còn cục bộ:** 3 sách (`4-Hole` 12.9k, `Octagon-12` 9.4k, `Cross-16` 7.7k thế) tập trung quanh nhánh chính; gặp đối thủ chơi lệch lạ (anti-book) sớm ở ply 3–6 sẽ thoát sách và phải tính từ đầu.
+- **Tính không tất định nhẹ ở trung cuộc:** Lazy SMP chia sẻ bảng băm `SharedTT` không khóa (`256 MB`) có thể đổi nhẹ nhánh cắt tỉa giữa các lần chạy (tàn cuộc exact vẫn bất biến toán học).
+
+### Hạn chế
+- **Không áp dụng được Retrograde Analysis thuần (Endgame Tablebase toàn bàn):** Khác Cờ Vua/Cờ Đam, Othello càng về cuối càng nhiều quân → lớp 0 ô trống phình to nhất (`Cross-16` $\sim 2^{48} \approx 2.8 \times 10^{14}$ trạng thái, chia $D_4$ vẫn $\sim 3.5 \times 10^{13}$ tốn hàng chục TB chỉ cho 1 lớp; `4-Hole` $\sim 2^{60}$), nước đi ngược (`un-flip`) không duy nhất sinh nhiều thế bất khả thi (unreachable), và 1 nước lật xuyên 8 ô không tách được bảng con độc lập. Giải chính xác thực tế chỉ khả thi bằng tìm kiếm xuôi (`Alpha-Beta/PVS + Exact Stability + df-pn`) từ khoảng `<= 25–27` ô trống.
+- **Phạm vi trọng số `3/4` cấu trúc bàn:** `eval_20xu_v5.bin` và 3 sách chỉ huấn luyện cho **4-Hole, Octagon-12, Cross-16**. Bàn **Standard 8×8** hoặc mặt nạ `blocked` tùy ý (`GENERIC`) chạy bằng heuristic dự phòng (`evaluate_pos_fallback`, tắt MPC) nên yếu hơn các engine Othello 8×8 chuyên dụng (Edax/Egaroucid) nếu chưa huấn luyện riêng.
+- **Yêu cầu phần cứng & kích thước mô hình:** Đạt tốc độ đỉnh trên CPU x86_64 có **AVX2 + BMI2 (`_pext_u64`)** (CPU thiếu BMI2 hoặc ARM64 chạy nhánh fallback chậm hơn) và GPU **OpenCL 1.2+** cho Tầng 2 huấn luyện. Tệp `eval_20xu_v5.bin` nặng `36.0 MB` không phù hợp thiết bị nhúng siêu ít RAM/ROM.
+- **Độ rộng khoảng tin cậy thống kê:** Các cổng `36–60` ván (`±83..±116 Elo`) đủ khẳng định thắng áp đảo trước `main` (`SPRT H1 ACCEPTED`, `LLR=+3.98`), nhưng để đo chính xác chênh lệch nhỏ `~10–15 Elo` giữa các phiên bản sát trần (`v6` vs `v5`) cần hàng nghìn ván (`SPRT[0, 10]`).
